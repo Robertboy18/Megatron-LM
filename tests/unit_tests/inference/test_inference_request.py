@@ -1436,3 +1436,38 @@ def test_resumed_record_merge(new_epoch):
         == expected_telemetry
         == FinishedRequestRecord([(0, 6), (2, 7), *restamp], [(0, new_epoch)], 1, 10, "stop")
     )
+
+
+@pytest.mark.parametrize("generated_tokens", [[], [7]])
+def test_prefill_handoff_merge_keeps_one_routing_row_per_prompt_token(generated_tokens):
+    """A prefill handoff forwards every prompt token. With no generated token (the sampled
+    token travels in the handoff's resume tokens) it still carries one routing row per
+    prompt token, and both merge() and serialize() must accept that count."""
+    prompt = torch.tensor([1, 2, 3, 4])
+    routing = np.arange(4 * 2 * 1, dtype=np.int32).reshape(4, 2, 1)
+    req = _make_dynamic_request(
+        prompt_tokens=prompt,
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=1, termination_id=0, do_kv_handoff=True
+        ),
+        generated_tokens=list(generated_tokens),
+        routing_indices=routing,
+    )
+
+    merged = DynamicInferenceRequestRecord.from_request(req).merge()
+
+    np.testing.assert_array_equal(merged.routing_indices, routing)
+    obj = merged.serialize()
+    assert obj["routing_indices"][0] == "ndarray"
+
+
+def test_regular_request_merge_still_drops_mismatched_routing():
+    """Without a handoff, a request carries one row fewer than its tokens; a prompt-length
+    routing block with no generated token does not match and is dropped, as before."""
+    req = _make_dynamic_request(
+        generated_tokens=[], routing_indices=np.zeros((4, 2, 1), dtype=np.int32)
+    )
+
+    merged = DynamicInferenceRequestRecord.from_request(req).merge()
+
+    assert merged.routing_indices is None

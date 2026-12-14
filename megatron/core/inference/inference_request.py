@@ -646,6 +646,20 @@ def resolve_multimodal_data_for_engine(
         )
 
 
+def expected_routing_rows(prompt_len: int, generated_len: int, sampling_params) -> int:
+    """Routing rows a finished request carries: one per token that ran forward.
+
+    The last generated token never runs forward, so a request normally carries
+    ``prompt_len + generated_len - 1`` rows. A prefill handoff forwards every prompt
+    token, and its sampled token may travel only in the handoff's resume tokens (no
+    generated token), so it carries at least one row per prompt token.
+    """
+    rows = prompt_len + generated_len - 1
+    if getattr(sampling_params, "do_kv_handoff", False):
+        rows = max(rows, prompt_len)
+    return rows
+
+
 def _merge_routing(parts: List[np.ndarray], total_rows: int) -> Optional[np.ndarray]:
     """Combine the routing of a sequence's segments, each recorded from the sequence's first row."""
     merged, covered = [], 0
@@ -1207,14 +1221,14 @@ class DynamicInferenceRequest(InferenceRequest):
         # views around super(), then restore the request's local state.
         prompt_len = len(self.prompt_tokens) if self.prompt_tokens is not None else None
 
-        # Sanity check routing_indices: ndarray [total_tokens - 1, num_layers, topk]
+        # Sanity check routing_indices: ndarray [forwarded tokens, num_layers, topk]
         if self.routing_indices is not None:
-            total_tokens = prompt_len + len(self.generated_tokens)
-            # the last generated token does not undergo a forward pass
-            # hence we expect routing indices for total_tokens - 1
-            assert self.routing_indices.shape[0] == total_tokens - 1, (
+            expected_rows = expected_routing_rows(
+                prompt_len, len(self.generated_tokens), self.sampling_params
+            )
+            assert self.routing_indices.shape[0] == expected_rows, (
                 f"routing_indices first dimension {self.routing_indices.shape[0]} does not match "
-                f"total tokens {total_tokens-1}."
+                f"forwarded tokens {expected_rows}."
             )
 
         # An offloaded reply never carries the prompt tensors: the stager already holds
@@ -1659,7 +1673,12 @@ class DynamicInferenceRequestRecord:
         routing_parts = [r.routing_indices for r in self.requests if r.routing_indices is not None]
         if routing_parts:
             routing_indices = _merge_routing(
-                routing_parts, len(prompt_tokens) + len(generated_tokens) - 1
+                routing_parts,
+                expected_routing_rows(
+                    len(prompt_tokens),
+                    len(generated_tokens or []),
+                    self.requests[-1].sampling_params,
+                ),
             )
 
         # Detach the merged result's outer epoch lists under the engine's append-only

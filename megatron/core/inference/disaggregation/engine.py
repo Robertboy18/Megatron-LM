@@ -2,6 +2,8 @@
 
 """Dynamic inference engine composed with the KV/state hand-off behavior."""
 
+import logging
+
 from megatron.core.inference.disaggregation.coordinator_setup import NativeDisaggregationConfig
 from megatron.core.inference.disaggregation.inference_state_handoff import (
     InferenceStateHandoffMixin,
@@ -11,6 +13,8 @@ from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngin
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.utils import internal_api
+
+logger = logging.getLogger(__name__)
 
 try:
     import msgpack
@@ -55,6 +59,15 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
                         # The source coordinator returns these rows to the decode worker
                         # that claims the handoff, so they never cross the external router.
                         registration.append(encode_handoff_routing(request.routing_indices))
+                    elif getattr(self.context, "moe_enable_routing_replay", False):
+                        logger.warning(
+                            "Registering a prefill handoff without prompt routing while routing "
+                            "replay is on; the decode side will reject it: request_id=%s "
+                            "prompt=%d generated=%d",
+                            request.request_id,
+                            len(request.prompt_tokens),
+                            len(request.generated_tokens),
+                        )
                     self.socket_for_receiving_requests.send(
                         msgpack.packb(registration, use_bin_type=True)
                     )

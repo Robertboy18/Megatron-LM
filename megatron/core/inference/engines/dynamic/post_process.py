@@ -11,6 +11,7 @@ from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
     Status,
+    expected_routing_rows,
 )
 from megatron.core.utils import internal_api
 
@@ -455,10 +456,14 @@ class StepPostProcessingMixin:
                     # Reconstruct routing from per-block storage before popping.
                     if finished_routing_block_ids and request_id in finished_routing_block_ids:
                         block_ids = finished_routing_block_ids[request_id]
-                        total_tokens = len(request.prompt_tokens) + len(request.generated_tokens)
+                        forwarded_tokens = expected_routing_rows(
+                            len(request.prompt_tokens),
+                            len(request.generated_tokens),
+                            request.sampling_params,
+                        )
                         routing_replay = self.context.kv_block_allocator.routing_replay
                         request.routing_indices = routing_replay.reconstruct_routing_from_blocks(
-                            block_ids, total_tokens - 1
+                            block_ids, forwarded_tokens
                         )
 
                     # Request finished by normal means (termination_id, max_length, or stop word from previous step)
