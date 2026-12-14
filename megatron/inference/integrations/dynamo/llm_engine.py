@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import msgpack
+import numpy as np
 import zmq
 import zmq.asyncio
 from dynamo._core import Context
@@ -46,7 +47,7 @@ from megatron.core.inference.inference_client import (
     InferenceRequestAborted,
     InferenceRequestError,
 )
-from megatron.core.inference.inference_request import unwrap_serialized_tensors
+from megatron.core.inference.inference_request import deserialize_ndarray, unwrap_serialized_tensors
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.inference.integrations.dynamo.args import Config, parse_args
 from megatron.inference.integrations.dynamo.handoff_channel import HandoffChannel
@@ -56,6 +57,24 @@ from megatron.inference.integrations.dynamo.telemetry import EngineEventReceiver
 logger = logging.getLogger(__name__)
 _HEALTH_CHECK_TIMEOUT = 5.0
 _RELEASE_TIMEOUT = 5.0
+
+
+def final_routing_indices(final: dict[str, Any]) -> np.ndarray | None:
+    """Return a finished record's MoE routing, ``[total_tokens - 1, layers, topk]``.
+
+    Args:
+        final (dict[str, Any]): The finished request as the engine serialized it (and
+            :func:`unwrap_serialized_tensors` unwrapped it).
+
+    Returns:
+        np.ndarray | None: The routing, or None when routing replay is off.
+    """
+    value = final.get("routing_indices")
+    if value is None or isinstance(value, np.ndarray):
+        return value
+    if isinstance(value, (list, tuple)) and len(value) == 2 and value[0] == "ndarray":
+        return deserialize_ndarray(value[1])
+    return np.asarray(value)
 
 
 class InferenceRequestRejected(InferenceRequestError, ValueError):
@@ -385,7 +404,7 @@ class MegatronLLMEngine(LLMEngine):
             waiter = asyncio.shield(claim_task)
             self._request_waiters[context_id] = waiter
             try:
-                await waiter
+                routing = await waiter
                 if self._request_waiters.get(context_id) is not waiter or self._shutting_down:
                     raise asyncio.CancelledError
             except BaseException:
@@ -393,8 +412,19 @@ class MegatronLLMEngine(LLMEngine):
                 raise
             finally:
                 self._request_waiters.pop(context_id, None)
+            kv_meta = disagg.get("kv_meta") or {}
+            if routing is not None:
+                # The source coordinator returns the prompt's routing rows with the claim,
+                # so they reach the decode engine without crossing the Dynamo router.
+                kv_meta = {
+                    **kv_meta,
+                    "request_metadata": {
+                        **(kv_meta.get("request_metadata") or {}),
+                        "routing_indices": routing,
+                    },
+                }
             stream = self.client.add_request_with_kv_handoff_streaming(
-                token_ids, params, disagg.get("kv_meta") or {}, list(disagg.get("block_ids") or [])
+                token_ids, params, kv_meta, list(disagg.get("block_ids") or [])
             )
         else:
             stream = self.client.add_request_streaming(token_ids, params)
@@ -517,10 +547,9 @@ class MegatronLLMEngine(LLMEngine):
                 }
                 if params.return_log_probs:
                     chunk["log_probs"] = log_probs
-                if final.get("policy_epoch") is not None:
-                    chunk["engine_data"] = {
-                        "policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]
-                    }
+                engine_data = self._final_engine_data(final)
+                if engine_data:
+                    chunk["engine_data"] = engine_data
                 completed = True
                 yield chunk
                 return
@@ -553,6 +582,24 @@ class MegatronLLMEngine(LLMEngine):
                 f"{len(log_probs)} selected log probabilities for "
                 f"{len(token_ids)} generated tokens"
             )
+
+    def _final_engine_data(self, final: dict[str, Any]) -> dict[str, Any] | None:
+        """Build the final chunk's ``engine_data`` from the engine's finished record.
+
+        This is the result hook for backends that embed the adapter: a subclass can
+        extend what reaches its own code, e.g. with :func:`final_routing_indices`,
+        and strip it again before a chunk leaves the process. The default publishes
+        only the request's ``policy_epoch`` boundaries.
+
+        Args:
+            final (dict[str, Any]): The finished request, as the engine serialized it.
+
+        Returns:
+            dict[str, Any] | None: The chunk's ``engine_data``, or None for none.
+        """
+        if final.get("policy_epoch") is None:
+            return None
+        return {"policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]}
 
     @staticmethod
     def _validate_final_result(final: dict[str, Any]) -> None:
@@ -607,9 +654,10 @@ class MegatronLLMEngine(LLMEngine):
     ) -> None:
         await self._remote_handoff_command(address, request_id, instance_id)
 
-    async def _claim_remote_handoff(self, metadata: dict) -> None:
+    async def _claim_remote_handoff(self, metadata: dict) -> Any:
+        """Claim a source handoff; return its encoded prompt routing rows, if any."""
         release = HandoffRelease.from_metadata(metadata)
-        await self._remote_handoff_command(
+        return await self._remote_handoff_command(
             release.coordinator_addr,
             release.request_id,
             release.coordinator_instance_id,
@@ -635,7 +683,8 @@ class MegatronLLMEngine(LLMEngine):
 
     async def _remote_handoff_command(
         self, address: str, request_id: int, instance_id: str, *, owner: str | None = None
-    ) -> None:
+    ) -> Any:
+        """Send a claim (with ``owner``) or a release; return a claim's routing rows."""
         if owner is not None:
             command = [Headers.CLAIM_KV.value, int(request_id), instance_id, owner]
             expected = [Headers.CLAIM_KV_ACK.value, int(request_id), instance_id]
@@ -671,10 +720,16 @@ class MegatronLLMEngine(LLMEngine):
             # No remote read was submitted. Let Dynamo's migration layer
             # replay the request through prefill to obtain a fresh offer.
             raise StreamIncomplete("Unclaimed Megatron prefill handoff expired")
+        routing = None
         if owner is not None:
             expected.append(HandoffClaimStatus.ACCEPTED.value)
+            if len(reply) == len(expected) + 1:
+                # An accepted claim may carry the prompt's MoE routing rows.
+                routing = reply[-1]
+                reply = reply[:-1]
         if reply != expected:
             raise RuntimeError("Unexpected or rejected handoff acknowledgement")
+        return routing
 
     async def _release_completed_handoff(self, metadata: dict) -> None:
         release = HandoffRelease.from_metadata(metadata)

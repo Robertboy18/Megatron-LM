@@ -259,7 +259,12 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m pytest -q \
   `set_generation_epoch` while it ran). Clients receive it in
   `nvext.engine_data` by requesting `nvext.extra_fields: ["engine_data"]`.
   Without an epoch, and on partial or cancelled chunks, there is no
-  `engine_data`.
+  `engine_data`. A backend that embeds the adapter can extend it by overriding
+  `MegatronLLMEngine._final_engine_data`; `final_routing_indices` reads the
+  finished record's MoE routing for one.
+- With MoE routing replay, a decode worker receives the prompt's routing rows in
+  the source coordinator's claim acknowledgement and passes them to its engine, so
+  they never travel in `disaggregated_params` through the Dynamo router.
 - Engine failures are returned as errors, including failures received through
   the normal final-result channel. Selected-token logprobs and
   `sampling_options.include_stop_str_in_output` are supported; nonzero

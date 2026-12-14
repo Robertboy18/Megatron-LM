@@ -952,8 +952,13 @@ This does not disable CUDA-graph replay on decode workers.
 
 For RL, only the final decode completion writes to the request metadata ledger
 or payload stager. Handoffs preserve the request UID, policy/KV epoch history,
-and prefill eviction history. MoE routing replay is not supported: transfer
-setup rejects it because handoffs do not transfer the prompt's routing buffers.
+and prefill eviction history. With MoE routing replay, handoffs also carry the
+prompt's routing rows, so the decode completion reports routing for every token.
+A native coordinator forwards them with the handoff metadata; an external control
+plane such as Dynamo receives them from the source coordinator when it claims the
+handoff, so they do not cross its router. Enable routing replay on both prefill and
+decode engines; transfer setup rejects it with pipeline parallelism, because routing
+is recorded per pipeline stage.
 
 Shard models require a distributed checkpoint format such as `torch_dist`; legacy `torch`
 checkpoints are rejected. For native RL, configure parallelism in

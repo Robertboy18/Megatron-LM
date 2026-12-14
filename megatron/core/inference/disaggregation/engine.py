@@ -6,6 +6,7 @@ from megatron.core.inference.disaggregation.coordinator_setup import NativeDisag
 from megatron.core.inference.disaggregation.inference_state_handoff import (
     InferenceStateHandoffMixin,
 )
+from megatron.core.inference.disaggregation.routing_handoff import encode_handoff_routing
 from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import DynamicInferenceRequest
@@ -30,7 +31,11 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
     ) -> dict | None:
         """A prefill handoff is intermediate, not a ledger/stager completion."""
         if request.disaggregated_params:
-            return request.serialize()
+            reply = request.serialize()
+            # The prompt's routing rows reach the decode side through REGISTER_KV and the
+            # claim acknowledgement; the adapter that publishes this reply never reads them.
+            reply["routing_indices"] = None
+            return reply
         return super()._record_and_serialize_finished_request(request)
 
     def _send_requests_to_coordinator(self, requests: list[DynamicInferenceRequest]) -> None:
@@ -41,14 +46,17 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
             # guarantees REGISTER_KV is processed before ENGINE_REPLY.
             for request in requests:
                 if request.disaggregated_params:
+                    registration = [
+                        Headers.REGISTER_KV.value,
+                        request.request_id,
+                        self._require_handoff_claim,
+                    ]
+                    if request.routing_indices is not None:
+                        # The source coordinator returns these rows to the decode worker
+                        # that claims the handoff, so they never cross the external router.
+                        registration.append(encode_handoff_routing(request.routing_indices))
                     self.socket_for_receiving_requests.send(
-                        msgpack.packb(
-                            [
-                                Headers.REGISTER_KV.value,
-                                request.request_id,
-                                self._require_handoff_claim,
-                            ]
-                        )
+                        msgpack.packb(registration, use_bin_type=True)
                     )
         super()._send_requests_to_coordinator(requests)
 

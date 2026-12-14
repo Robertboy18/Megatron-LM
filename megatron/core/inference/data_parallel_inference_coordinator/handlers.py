@@ -445,12 +445,20 @@ def handle_register_kv(coordinator, sender_identity, metadata, bodies):
         "REGISTER_KV is only valid for externally routed handoffs; "
         "native disaggregation owns its prefill reservations"
     )
-    if sender_identity in coordinator.identities_of_data_parallel_ranks and len(metadata) in (2, 3):
+    if sender_identity in coordinator.identities_of_data_parallel_ranks and len(metadata) in (
+        2,
+        3,
+        4,
+    ):
         # Two-field registrations predate the claim protocol. Do not expire a
         # source whose consumers can submit reads without claiming first.
-        require_claim = len(metadata) == 3 and metadata[2] is True
+        # A fourth field holds the prompt's MoE routing rows, kept for the claimant.
+        require_claim = len(metadata) >= 3 and metadata[2] is True
         coordinator.handoff_ownership.offer(
-            int(metadata[1]), sender_identity, require_claim=require_claim
+            int(metadata[1]),
+            sender_identity,
+            require_claim=require_claim,
+            routing=metadata[3] if len(metadata) == 4 else None,
         )
 
 
@@ -480,6 +488,11 @@ def handle_handoff_owner(coordinator, sender_identity, metadata, bodies):
             else HandoffClaimStatus.REJECTED
         )
         reply = [Headers.CLAIM_KV_ACK.value, request_id, instance_id, status.value]
+        if status == HandoffClaimStatus.ACCEPTED:
+            routing = coordinator.handoff_ownership.take_routing(request_id)
+            if routing is not None:
+                # The claimant needs the prompt's routing rows before it imports the KV.
+                reply.append(routing)
     else:
         if len(metadata) != 3:
             return

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import msgpack
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -42,6 +43,7 @@ from megatron.core.inference.disaggregation.pending_handoff_imports import (
     PendingKvImport,
     PendingSSMImport,
 )
+from megatron.core.inference.disaggregation.routing_handoff import encode_handoff_routing
 from megatron.core.inference.disaggregation.transfer_backends.base import (
     TransferStartError,
     compute_buffer_geometry,
@@ -52,6 +54,7 @@ from megatron.core.inference.engines.dynamic_engine import (
     EngineState,
     RequestEntry,
 )
+from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -2286,7 +2289,6 @@ def test_decode_role_rejects_prompt_scheduling(handoff_loop):
             False,
             "requires kv_cache_management_mode='persist'",
         ),
-        (KVCacheManagementMode.PERSIST, True, False, "does not support MoE routing replay"),
         (KVCacheManagementMode.PERSIST, False, True, "does not support DSA models with MTP"),
     ],
 )
@@ -2306,6 +2308,209 @@ def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, err
         engine.setup_kv_transfer(role)
     assert engine._kv_transfer_agent is None
     assert engine._kv_transfer_role is None
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_transfer_rejects_routing_replay_with_pipeline_parallelism(role):
+    """Routing is recorded per pipeline stage, so a handoff could carry only some layers."""
+    engine = object.__new__(InferenceStateHandoffMixin)
+    engine._initialize_disaggregation_state()
+    engine.pg_collection = SimpleNamespace(pp=object(), tp=None, mp=None)
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(cuda_graph_all_prefills=False),
+        is_hybrid_model=False,
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        moe_enable_routing_replay=True,
+        cache_dsa_indexer_keys=False,
+        num_speculative_tokens=0,
+    )
+    with (
+        mock.patch(f"{_HANDOFF_MODULE}.get_pg_size", return_value=2),
+        pytest.raises(ValueError, match="pipeline_model_parallel_size=1"),
+    ):
+        engine.setup_kv_transfer(role)
+    assert engine._kv_transfer_role is None
+
+
+_HANDOFF_MODULE = "megatron.core.inference.disaggregation.inference_state_handoff"
+_ROUTING_LAYERS, _ROUTING_TOPK = 2, 3
+
+
+def _routing(prompt_len, offset=0):
+    """Distinct expert IDs per (token, layer, slot), shifted by ``offset``."""
+    rows = np.arange(prompt_len * _ROUTING_LAYERS * _ROUTING_TOPK, dtype=np.int32) + offset
+    return rows.reshape(prompt_len, _ROUTING_LAYERS, _ROUTING_TOPK)
+
+
+def _routing_import_harness(handoff_loop):
+    """A decode engine with real per-block routing storage and routing replay on."""
+    engine = _mtp_import_harness(handoff_loop)
+    engine.context.enable_mtp_kv_cache = False
+    engine.context.moe_enable_routing_replay = True
+    engine.context.moe_routing_metadata = SimpleNamespace(moe_router_topk=_ROUTING_TOPK)
+    return engine
+
+
+@pytest.fixture
+def moe_layers():
+    with mock.patch(
+        f"{_HANDOFF_MODULE}.RouterReplay.get_instances", return_value=[object()] * _ROUTING_LAYERS
+    ):
+        yield
+
+
+def _source_metadata(routing=None):
+    return {
+        "uid": "chatcmpl-source",
+        "policy_epoch": None,
+        "kv_cache_epoch": None,
+        "eviction_timestamps": [],
+        "routing_indices": None if routing is None else encode_handoff_routing(routing),
+    }
+
+
+def _import_with_routing(engine, handoff_loop, request_id, prompt, src_blocks, routing, budget=2):
+    engine.add_request_with_kv_handoff(
+        request_id,
+        prompt,
+        SamplingParams(num_tokens_to_generate=budget),
+        {
+            "request_id": request_id,
+            "resume_tokens": [99],
+            "request_metadata": _source_metadata(routing),
+        },
+        src_blocks,
+    )
+    _drain_loop(handoff_loop)
+    pending = engine._pending_kv_imports.pop()
+    assert pending.local_error is None
+    local_blocks = list(pending.local_blocks)
+    with mock.patch(f"{_HANDOFF_MODULE}.admit_prefilled_decode"):
+        engine._finalize_kv_handoff_import(pending)
+    return local_blocks
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_handoff_carries_prompt_routing_to_decode_blocks(handoff_loop, moe_layers, native):
+    """The decode engine runs no prompt token forward, so its blocks get the source's rows.
+
+    A native source puts them in the handoff metadata; an external one registers them with
+    its coordinator, whose claim acknowledgement the adapter merges into the metadata.
+    """
+    cls = DisaggDynamicInferenceEngine if native else StateHandoffDynamicInferenceEngine
+    prefill = object.__new__(cls)
+    prefill._initialize_disaggregation_state()
+    prefill._disagg_config = object() if native else None
+    prefill._kv_transfer_role = "prefill"
+    prefill._require_handoff_claim = True
+    prefill.local_metadata_ledger_enabled = False
+    prefill.payload_stager = None
+    prefill.socket_for_receiving_requests = mock.Mock()
+    prefill.finished_request_count = 0
+    prefill.context = mock.Mock()
+    prompt = list(range(1, 10))  # Block size 4: two full blocks and a partial tail.
+    routing = _routing(len(prompt))
+    source = DynamicInferenceRequest(
+        request_id=7,
+        prompt_tokens=torch.tensor(prompt),
+        sampling_params=SamplingParams(num_tokens_to_generate=1, do_kv_handoff=True),
+    )
+    source.generated_tokens = [99]  # Prefill samples the first token; it runs no forward.
+    source.routing_indices = routing
+    source.status = Status.COMPLETED
+    source.disaggregated_params = {
+        "request_id": 7,
+        "block_ids": [100, 101, 102],
+        "kv_meta": {"resume_tokens": [99]},
+    }
+    entry = RequestEntry(
+        record=DynamicInferenceRequestRecord.from_request(source),
+        future=handoff_loop.create_future(),
+    )
+    completed = prefill._complete_request(entry)
+    prefill._send_requests_to_coordinator([completed])
+    socket = prefill.socket_for_receiving_requests
+    reply = msgpack.unpackb(socket.send_multipart.call_args.args[0][1])
+    kv_meta = reply["disaggregated_params"]["kv_meta"]
+    if native:
+        socket.send.assert_not_called()
+    else:
+        # Routing never rides the published handoff: it is registered with the coordinator.
+        assert kv_meta["request_metadata"]["routing_indices"] is None
+        assert reply["routing_indices"] is None
+        registration = msgpack.unpackb(socket.send.call_args.args[0])
+        assert registration[:3] == [Headers.REGISTER_KV.value, 7, True]
+        kv_meta["request_metadata"]["routing_indices"] = registration[3]
+    kv_meta = msgpack.unpackb(msgpack.packb(kv_meta, use_bin_type=True))
+
+    decode = _routing_import_harness(handoff_loop)
+    decode.add_request_with_kv_handoff(
+        70, prompt, SamplingParams(num_tokens_to_generate=4), kv_meta, [100, 101, 102]
+    )
+    _drain_loop(handoff_loop)
+    pending = decode._pending_kv_imports.pop()
+    blocks = list(pending.local_blocks)
+    with mock.patch(f"{_HANDOFF_MODULE}.admit_prefilled_decode"):
+        decode._finalize_kv_handoff_import(pending)
+
+    routing_replay = decode.context.kv_block_allocator.routing_replay
+    reconstructed = routing_replay.reconstruct_routing_from_blocks(blocks, len(prompt))
+    np.testing.assert_array_equal(reconstructed, routing)
+    np.testing.assert_array_equal(decode.get_request(70).routing_indices, routing)
+
+
+def test_imported_routing_keeps_a_matched_prefix_blocks_rows(handoff_loop, moe_layers):
+    """A reused prefix-cache block keeps its rows, as it does for a local prefill."""
+    engine = _routing_import_harness(handoff_loop)
+    routing_replay = engine.context.kv_block_allocator.routing_replay
+    first_routing = _routing(9)
+    first = _import_with_routing(
+        engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102], first_routing
+    )
+    second_routing = _routing(9, offset=1000)
+    second = _import_with_routing(
+        engine, handoff_loop, 8, [*range(1, 9), 42], [200, 201, 202], second_routing
+    )
+    # The first two full blocks are cached; only the private tail is imported.
+    assert second[:2] == first[:2]
+    expected = np.concatenate([first_routing[:8], second_routing[8:]])
+    np.testing.assert_array_equal(
+        routing_replay.reconstruct_routing_from_blocks(second, 9), expected
+    )
+
+
+@pytest.mark.parametrize(
+    "routing, error",
+    [
+        (None, "handoff carries no prompt routing"),
+        (_routing(5), r"expects \(9, 2, 3\)"),
+        (np.zeros((9, _ROUTING_LAYERS + 1, _ROUTING_TOPK), dtype=np.int32), r"expects \(9, 2, 3\)"),
+    ],
+    ids=["missing", "wrong-prompt-length", "wrong-layer-count"],
+)
+def test_routing_mismatch_is_rejected_before_any_transfer(handoff_loop, moe_layers, routing, error):
+    engine = _routing_import_harness(handoff_loop)
+    with pytest.raises(ValueError, match=error):
+        engine.add_request_with_kv_handoff(
+            7,
+            list(range(1, 10)),
+            SamplingParams(num_tokens_to_generate=2),
+            {"request_id": 7, "resume_tokens": [99], "request_metadata": _source_metadata(routing)},
+            [100, 101, 102],
+        )
+    assert engine._kv_transfer_agent.calls == []
+    assert not engine._pending_kv_imports and not engine._deferred_kv_handoffs
+
+
+def test_decode_without_routing_replay_ignores_carried_routing(handoff_loop):
+    engine = _mtp_import_harness(handoff_loop)
+    engine.context.enable_mtp_kv_cache = False
+    engine.context.moe_enable_routing_replay = False
+    blocks = _import_with_routing(
+        engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102], _routing(9)
+    )
+    routing_replay = engine.context.kv_block_allocator.routing_replay
+    assert all(routing_replay.get_block_routing(block) is None for block in blocks)
 
 
 def _mtp_import_harness(handoff_loop):

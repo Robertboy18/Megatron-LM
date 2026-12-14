@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Dict
 
+import numpy as np
 import torch
 
 from megatron.core.inference.config import KVCacheManagementMode
@@ -33,6 +34,7 @@ from megatron.core.inference.disaggregation.pending_handoff_imports import (
     PendingSSMImport,
     publishable_block_count,
 )
+from megatron.core.inference.disaggregation.routing_handoff import decode_handoff_routing
 from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout, SSMStateDims
 from megatron.core.inference.disaggregation.transfer_backends.base import (
     TransferStartError,
@@ -50,6 +52,7 @@ from megatron.core.inference.inference_request import (
     Status,
     compute_block_hashes_batched,
 )
+from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.utils import get_pg_rank, get_pg_size
 
 if TYPE_CHECKING:
@@ -114,8 +117,14 @@ class InferenceStateHandoffMixin:
         request = super()._finalize_request(request_entry)
         if request.disaggregated_params:
             # The merged record includes evictions from all prefill checkpoints.
+            # A native coordinator forwards this metadata over its own MessagePack hop, so
+            # the prompt's routing rows ride along. An external control plane publishes it
+            # through a router of its own; there the rows go to the source coordinator in
+            # REGISTER_KV and reach the decode side in the claim acknowledgement.
             request.disaggregated_params["kv_meta"]["request_metadata"] = asdict(
-                HandoffRequestMetadata.from_request(request)
+                HandoffRequestMetadata.from_request(
+                    request, include_routing=self._get_disaggregation_config() is not None
+                )
             )
         return request
 
@@ -344,10 +353,12 @@ class InferenceStateHandoffMixin:
                 "Disaggregated KV transfer requires kv_cache_management_mode='persist'; "
                 "offload and recompute invalidate registered transfer buffers"
             )
-        if self.context.moe_enable_routing_replay:
+        if self.context.moe_enable_routing_replay and get_pg_size(self.pg_collection.pp) > 1:
+            # Routing is recorded per pipeline stage and reported from the first one, so a
+            # handoff's rows would cover only the source's first-stage layers.
             raise ValueError(
-                "Disaggregated KV transfer does not support MoE routing replay; "
-                "handoffs do not transfer the prompt's routing-replay buffers"
+                "Disaggregated KV transfer supports MoE routing replay only with "
+                "pipeline_model_parallel_size=1"
             )
         if role == "decode":
             # Shared launch flags still apply to prefill workers. Disable only
@@ -1003,8 +1014,11 @@ class InferenceStateHandoffMixin:
                 "Decode-only handoff requires every prompt KV block, including the partial tail: "
                 f"expected {expected_blocks}, got {num_blocks}"
             )
-        future = self._loop.create_future()
         request_metadata = kv_meta.get("request_metadata")
+        if request_metadata is not None:
+            request_metadata = HandoffRequestMetadata(**request_metadata)
+        routing = self._handoff_prompt_routing(request_metadata, len(prompt))
+        future = self._loop.create_future()
         handoff = DeferredKvHandoff(
             request_id=request_id,
             prompt=prompt,
@@ -1017,9 +1031,8 @@ class InferenceStateHandoffMixin:
             num_blocks=num_blocks,
             future=future,
             offload_params=offload_params,
-            request_metadata=(
-                HandoffRequestMetadata(**request_metadata) if request_metadata is not None else None
-            ),
+            request_metadata=request_metadata,
+            routing=routing,
         )
         # Preserve receive order under backpressure. This is required by NCCL's
         # two-sided transport and also prevents a stream of small handoffs from
@@ -1042,6 +1055,72 @@ class InferenceStateHandoffMixin:
                 len(self._deferred_kv_handoffs),
             )
         return future
+
+    def _handoff_prompt_routing(
+        self, request_metadata: HandoffRequestMetadata | None, prompt_len: int
+    ) -> np.ndarray | None:
+        """Decode and check the prompt's routing rows before any transfer starts.
+
+        Side: decode engine. Every model-parallel rank checks the same metadata against the
+        same model, so a rejection is raised on all of them.
+
+        Args:
+            request_metadata (HandoffRequestMetadata | None): The handoff's source history.
+            prompt_len (int): Prompt tokens, one routing row each.
+
+        Returns:
+            np.ndarray | None: ``[prompt_len, layers, topk]`` rows, or None when routing
+                replay is off on this engine.
+        """
+        if not getattr(self.context, "moe_enable_routing_replay", False):
+            return None
+        encoded = request_metadata.routing_indices if request_metadata is not None else None
+        if encoded is None:
+            raise ValueError(
+                "MoE routing replay is enabled on this decode engine, but the handoff carries "
+                "no prompt routing; enable routing replay on the prefill engine too"
+            )
+        routing = decode_handoff_routing(encoded)
+        expected = (
+            prompt_len,
+            len(RouterReplay.get_instances(is_mtp_layer=False)),
+            self.context.moe_routing_metadata.moe_router_topk,
+        )
+        if routing.shape != expected:
+            raise ValueError(
+                f"Handoff routing has shape {routing.shape}; this decode engine expects "
+                f"{expected} (prompt tokens, MoE layers, top-k)"
+            )
+        return routing
+
+    def _import_handoff_routing(
+        self, pending: PendingKvImport, request: DynamicInferenceRequest
+    ) -> None:
+        """Store the source's prompt routing in the imported request's blocks.
+
+        Side: decode engine. The decode engine runs none of the prompt forward, so its
+        blocks would otherwise hold no rows for it and the request's routing could not be
+        reconstructed when it finishes. A matched prefix-cache block keeps the rows it
+        already holds, as it does for a local prefill.
+        """
+        routing_replay = self.context.kv_block_allocator.routing_replay
+        block_size = self.context.block_size_tokens
+        for block_idx, block_id in enumerate(pending.local_blocks):
+            rows = pending.routing[block_idx * block_size : (block_idx + 1) * block_size]
+            if len(rows) == 0:
+                break
+            if (
+                block_idx < pending.cached_prefix_block_count
+                and routing_replay.get_block_routing(block_id) is not None
+            ):
+                continue
+            routing_replay.store_block_routing(block_id, np.arange(len(rows)), rows)
+        # A request the transferred token already finishes completes without a forward
+        # step, so nothing reconstructs its routing from the blocks at completion. Read it
+        # back here, as a completion would, so a kept prefix-cache block reports its rows.
+        request.routing_indices = routing_replay.reconstruct_routing_from_blocks(
+            pending.local_blocks, len(pending.prompt)
+        )
 
     def _try_start_kv_handoff_import(self, handoff: DeferredKvHandoff) -> bool:
         """Reserve cache state and start one import, or return without mutation.
@@ -1179,6 +1258,7 @@ class InferenceStateHandoffMixin:
             hashes=handoff.hashes,
             block_hash_salt=handoff.kv_meta.get("block_hash_salt"),
             request_metadata=handoff.request_metadata,
+            routing=handoff.routing,
             cached_prefix_block_count=len(cached_blocks),
             shared_block_count=shared_block_count,
             handle=handle,
@@ -1466,6 +1546,8 @@ class InferenceStateHandoffMixin:
                 request.generated_log_probs = list(pending.resume_log_probs)
             finished = self._accept_prefilled_token(request, first_token)
             request.num_cached_tokens = len(pending.prompt)
+            if pending.routing is not None:
+                self._import_handoff_routing(pending, request)
             if pending.request_metadata is not None:
                 pending.request_metadata.restore(
                     request, None if finished else self._generation_epoch

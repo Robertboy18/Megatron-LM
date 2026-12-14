@@ -161,7 +161,7 @@ async def test_decode_claims_before_submission_and_retries_only_safe_releases(so
     release = HandoffRelease("tcp://prefill:5000", "prefill", 7)
     stream = AsyncStream(4, MagicMock())
     stream.finish(exception=InferenceRequestError("decode failed", source_safe=source_safe))
-    engine._claim_remote_handoff = AsyncMock()
+    engine._claim_remote_handoff = AsyncMock(return_value=None)
 
     def submit(*args):
         engine._claim_remote_handoff.assert_awaited_once_with(asdict(release))

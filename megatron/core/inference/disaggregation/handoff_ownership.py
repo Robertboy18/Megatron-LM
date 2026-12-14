@@ -5,6 +5,7 @@
 import time
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 
 class HandoffClaimStatus(str, Enum):
@@ -20,6 +21,8 @@ class _Handoff:
     engine: bytes
     expires_at: float | None
     owner: str | None = None
+    # The prompt's encoded MoE routing rows, handed to the claimant once.
+    routing: Any = None
 
 
 class HandoffOwnership:
@@ -41,14 +44,39 @@ class HandoffOwnership:
         self._expired: dict[int, None] = {}
         self._max_expired_offers = 4096
 
-    def offer(self, request_id: int, engine: bytes, *, require_claim: bool = False) -> None:
-        """Register source state; only claim-aware consumers permit offer expiry."""
+    def offer(
+        self, request_id: int, engine: bytes, *, require_claim: bool = False, routing: Any = None
+    ) -> None:
+        """Register source state; only claim-aware consumers permit offer expiry.
+
+        Args:
+            request_id (int): The source engine's request ID.
+            engine (bytes): The source engine's identity.
+            require_claim (bool): Expire the offer if no consumer claims it in time.
+            routing (Any): Encoded prompt routing rows to hand to the claimant.
+        """
         if request_id in self._expired:
             return  # A delayed duplicate registration cannot resurrect expired state.
         self._handoffs.setdefault(
             request_id,
-            _Handoff(engine, time.monotonic() + self.offer_timeout if require_claim else None),
+            _Handoff(
+                engine,
+                time.monotonic() + self.offer_timeout if require_claim else None,
+                routing=routing,
+            ),
         )
+
+    def take_routing(self, request_id: int) -> Any:
+        """Return a claimed handoff's routing rows and stop holding them.
+
+        Only the accepted claimant receives them; a claim is accepted once, so the rows
+        are not kept until the source's release.
+        """
+        handoff = self._handoffs.get(request_id)
+        if handoff is None:
+            return None
+        routing, handoff.routing = handoff.routing, None
+        return routing
 
     def claim(self, request_id: int, owner: str) -> HandoffClaimStatus:
         """Claim once before reading; duplicate consumers must not share a release."""

@@ -8,6 +8,9 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
+import numpy as np
+
+from megatron.core.inference.disaggregation.routing_handoff import encode_handoff_routing
 from megatron.core.inference.inference_request import (
     DynamicInferenceEvent,
     DynamicInferenceEventType,
@@ -40,10 +43,21 @@ class HandoffRequestMetadata:
     policy_epoch: list[tuple[int, int]] | None
     kv_cache_epoch: list[tuple[int, int]] | None
     eviction_timestamps: list[float]
+    # The prompt's MoE routing rows (`encode_handoff_routing`) when routing replay is on.
+    # Native control planes fill it at the source; external ones on the decode side, from
+    # the source coordinator's claim acknowledgement.
+    routing_indices: dict | None = None
 
     @classmethod
-    def from_request(cls, request: DynamicInferenceRequest) -> HandoffRequestMetadata:
-        """Capture the merged source history, including prefill evictions."""
+    def from_request(
+        cls, request: DynamicInferenceRequest, *, include_routing: bool = False
+    ) -> HandoffRequestMetadata:
+        """Capture the merged source history, including prefill evictions.
+
+        Args:
+            request (DynamicInferenceRequest): The finished prefill request.
+            include_routing (bool): Carry the prompt's routing rows in this metadata.
+        """
         return cls(
             uid=request.uid,
             policy_epoch=request.policy_epoch,
@@ -53,6 +67,11 @@ class HandoffRequestMetadata:
                 for event in request.events
                 if event.type == DynamicInferenceEventType.EVICT
             ],
+            routing_indices=(
+                encode_handoff_routing(request.routing_indices)
+                if include_routing and request.routing_indices is not None
+                else None
+            ),
         )
 
     def restore(self, request: DynamicInferenceRequest, generation_epoch: int | None) -> None:
@@ -88,6 +107,7 @@ class DeferredKvHandoff:
     future: asyncio.Future
     offload_params: dict | None = None
     request_metadata: HandoffRequestMetadata | None = None
+    routing: np.ndarray | None = None  # Prompt routing rows [prompt_len, layers, topk].
 
 
 @dataclass(kw_only=True)
@@ -121,6 +141,7 @@ class PendingKvImport:
     ssm: PendingSSMImport | None = None
     block_hash_salt: dict[int, str] | None = None
     request_metadata: HandoffRequestMetadata | None = None
+    routing: np.ndarray | None = None  # Prompt routing rows [prompt_len, layers, topk].
     offload_params: dict | None = None
     resume_tokens: List[int] = field(default_factory=list)  # Sampled token, then MTP proposals.
     resume_log_probs: List[float] = field(default_factory=list)  # First sampled token only.

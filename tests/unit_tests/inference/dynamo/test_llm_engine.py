@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import msgpack
+import numpy as np
 import pytest
 import zmq
 import zmq.asyncio
@@ -27,12 +28,19 @@ from megatron.core.inference.disaggregation.handoff_ownership import (
     HandoffClaimStatus,
     HandoffOwnership,
 )
+from megatron.core.inference.disaggregation.routing_handoff import (
+    decode_handoff_routing,
+    encode_handoff_routing,
+)
 from megatron.core.inference.engine_endpoint import InferenceEngineEndpoint
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_client import InferenceRequestAborted, InferenceRequestError
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.inference.integrations.dynamo.args import Config
-from megatron.inference.integrations.dynamo.llm_engine import MegatronLLMEngine
+from megatron.inference.integrations.dynamo.llm_engine import (
+    MegatronLLMEngine,
+    final_routing_indices,
+)
 
 
 def _config(role="aggregated"):
@@ -356,7 +364,7 @@ async def test_prefill_release_uses_registered_engine_endpoint():
 async def test_decode_uses_streaming_kv_handoff():
     handoff = MagicMock(return_value=_stream({"final": {"generated_tokens": [9]}}))
     engine = MegatronLLMEngine(_config("decode"))
-    engine._claim_remote_handoff = AsyncMock()
+    engine._claim_remote_handoff = AsyncMock(return_value=None)
     engine._release_completed_handoff = AsyncMock()
     engine.client = SimpleNamespace(add_request_with_kv_handoff_streaming=handoff)
     request = {"token_ids": [1], "sampling_options": {}, "stop_conditions": {"max_tokens": 1}}
@@ -429,6 +437,121 @@ async def test_decode_claim_expiry_is_retryable_without_read_or_release(monkeypa
         await asyncio.gather(server, return_exceptions=True)
         router.close(linger=0)
         context.term()
+
+
+@pytest.mark.asyncio
+async def test_decode_passes_claimed_routing_to_its_engine(monkeypatch):
+    """Routing rows come back with the claim and reach the engine in the handoff metadata.
+
+    The rows never ride ``disaggregated_params``, which crosses the Dynamo router.
+    """
+    routing = encode_handoff_routing(np.arange(24, dtype=np.int32).reshape(4, 3, 2))
+    context = zmq.asyncio.Context()
+    router = context.socket(zmq.ROUTER)
+    port = router.bind_to_random_port("tcp://127.0.0.1")
+    coord = SimpleNamespace(
+        instance_id="source",
+        known_clients=set(),
+        identities_of_data_parallel_ranks={b"prefill"},
+        is_disaggregated_inference=lambda: False,
+        router_socket=router,
+        _send_to_client=router.send_multipart,
+        handoff_ownership=HandoffOwnership(),
+    )
+    # The source engine registers its handoff, with the rows, before publishing it.
+    HANDLERS[Headers.REGISTER_KV](
+        coord,
+        b"prefill",
+        msgpack.unpackb(
+            msgpack.packb([Headers.REGISTER_KV.value, 7, True, routing], use_bin_type=True)
+        ),
+        [],
+    )
+
+    async def serve():
+        while True:
+            identity, payload = await router.recv_multipart()
+            metadata = msgpack.unpackb(payload, raw=False)
+            HANDLERS[Headers(metadata[0])](coord, identity, metadata, [])
+
+    server = asyncio.create_task(serve())
+    handoff = MagicMock(return_value=_stream({"final": {"generated_tokens": [9]}}))
+    engine = MegatronLLMEngine(_config("decode"))
+    engine.client = SimpleNamespace(add_request_with_kv_handoff_streaming=handoff)
+    engine._release_completed_handoff = AsyncMock()
+    request_metadata = {"uid": "chatcmpl-source", "routing_indices": None}
+    prefill = {
+        "disaggregated_params": {
+            "kv_meta": {"peer": "prefill", "request_metadata": request_metadata},
+            "block_ids": [4],
+            "release": {
+                "coordinator_addr": f"tcp://127.0.0.1:{port}",
+                "coordinator_instance_id": "source",
+                "request_id": 7,
+            },
+        }
+    }
+    monkeypatch.setattr(
+        "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result",
+        lambda *_: prefill,
+    )
+    try:
+        chunks = [chunk async for chunk in engine.generate({"token_ids": [1]}, _Context())]
+        assert chunks[-1]["token_ids"] == [9]
+        kv_meta = handoff.call_args.args[2]
+        assert kv_meta["peer"] == "prefill"
+        assert kv_meta["request_metadata"]["uid"] == "chatcmpl-source"
+        np.testing.assert_array_equal(
+            decode_handoff_routing(kv_meta["request_metadata"]["routing_indices"]),
+            np.arange(24).reshape(4, 3, 2),
+        )
+        # The published metadata the adapter received is left as it was.
+        assert request_metadata["routing_indices"] is None
+        # The coordinator hands the rows over once and no longer holds them.
+        assert coord.handoff_ownership.take_routing(7) is None
+    finally:
+        await engine.cleanup()
+        server.cancel()
+        await asyncio.gather(server, return_exceptions=True)
+        router.close(linger=0)
+        context.term()
+
+
+class _RoutingEngine(MegatronLLMEngine):
+    """A backend embedding the adapter, reading routing through the result hook."""
+
+    def _final_engine_data(self, final):
+        engine_data = super()._final_engine_data(final) or {}
+        routing = final_routing_indices(final)
+        if routing is not None:
+            engine_data["routing_indices"] = routing
+        return engine_data or None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_cls", [MegatronLLMEngine, _RoutingEngine])
+async def test_final_engine_data_hook_exposes_routing_only_when_overridden(engine_cls):
+    routing = np.arange(12, dtype=np.int32).reshape(2, 3, 2)
+    final = {
+        "generated_tokens": ["tensor", [7, 8]],
+        "policy_epoch": [[0, 3]],
+        # As the engine serializes an ndarray field and MessagePack returns it.
+        "routing_indices": ["ndarray", {"data": routing.tolist(), "dtype": "int32"}],
+    }
+    engine = engine_cls(_config())
+    engine.client = SimpleNamespace(
+        add_request_streaming=MagicMock(return_value=_stream({"final": final}))
+    )
+    request = {"token_ids": [1], "sampling_options": {}, "stop_conditions": {"max_tokens": 2}}
+
+    chunks = [chunk async for chunk in engine.generate(request, _Context())]
+
+    engine_data = chunks[-1]["engine_data"]
+    assert engine_data["policy_epoch"] == [[0, 3]]
+    if engine_cls is MegatronLLMEngine:
+        assert "routing_indices" not in engine_data
+    else:
+        np.testing.assert_array_equal(engine_data["routing_indices"], routing)
 
 
 @pytest.mark.asyncio
@@ -748,7 +871,7 @@ async def test_failed_final_reply_propagates_engine_error(role, event_type):
     stream.finish()
     engine = MegatronLLMEngine(_config(role))
     engine._engine_endpoint = _endpoint()
-    engine._claim_remote_handoff = AsyncMock()
+    engine._claim_remote_handoff = AsyncMock(return_value=None)
     engine._release_completed_handoff = AsyncMock()
     engine.client = SimpleNamespace(
         add_request_streaming=MagicMock(return_value=stream),
@@ -779,7 +902,7 @@ async def test_cancelled_decode_waits_for_source_safe_ack_before_release():
     stream = AsyncStream(1, MagicMock())
     stream.finish(exception=InferenceRequestAborted("cancelled"))
     engine = MegatronLLMEngine(_config("decode"))
-    engine._claim_remote_handoff = AsyncMock()
+    engine._claim_remote_handoff = AsyncMock(return_value=None)
     engine._release_completed_handoff = AsyncMock()
     ack = asyncio.get_running_loop().create_future()
     engine.client = SimpleNamespace(
@@ -850,7 +973,7 @@ async def test_source_release_failure_does_not_block_or_fail_decode(caplog):
     stream.put({"final": {"status": "COMPLETED", "generated_tokens": [2, 3]}})
     stream.finish()
     engine = MegatronLLMEngine(_config("decode"))
-    engine._claim_remote_handoff = AsyncMock()
+    engine._claim_remote_handoff = AsyncMock(return_value=None)
     engine.client = SimpleNamespace(add_request_with_kv_handoff_streaming=lambda *args: stream)
     release_started = asyncio.Event()
     release_failed = asyncio.Event()
@@ -1005,7 +1128,7 @@ async def test_final_chunk_carries_policy_epoch_in_engine_data(role):
     final = {"generated_tokens": [7, 8], "policy_epoch": [[0, 3], [4, 4]]}
     stream = _stream({"partial": {"new_tokens": [7]}}, {"final": final})
     engine = MegatronLLMEngine(_config(role))
-    engine._claim_remote_handoff = AsyncMock()
+    engine._claim_remote_handoff = AsyncMock(return_value=None)
     engine._release_completed_handoff = AsyncMock()
     engine.client = SimpleNamespace(
         add_request_streaming=MagicMock(return_value=stream),
