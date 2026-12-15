@@ -86,7 +86,7 @@ def checkpointed_forward(
     """Run a block with full activation checkpointing.
 
     TransformerBlock passes flat arguments and threads cross-attention context through
-    the layers. HybridStack supplies aux_inputs for its layer_interface calls.
+    the layers. HybridStack supplies aux_inputs for its forward_interface calls.
 
     If extract_layer_indices contains global layer indices, also return the requested
     intermediate hidden states. layer_offset is the first global index on this stage.

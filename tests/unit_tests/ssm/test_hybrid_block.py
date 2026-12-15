@@ -1309,7 +1309,7 @@ class TestHybridBlock:
         inputs = AuxInputs(attention_mask=attention_mask)
         with torch.no_grad():
             model_parallel_cuda_manual_seed(123)
-            atomic_output, _ = layer.layer_interface(hidden_states, inputs)
+            atomic_output, _ = layer.forward_interface(hidden_states, inputs)
 
             model_parallel_cuda_manual_seed(123)
             stage_one_state = layer.core_interface(hidden_states, inputs)

@@ -146,9 +146,9 @@ def get_custom_layer_type(layer_config: object) -> type[MegatronModule] | None:
         return None
     if not isinstance(layer_type, type) or not issubclass(layer_type, MegatronModule):
         raise TypeError("layer_type must be a MegatronModule subclass.")
-    if not callable(getattr(layer_type, "layer_interface", None)):
+    if not callable(getattr(layer_type, "forward_interface", None)):
         raise TypeError(
-            "layer_type must implement LayerInterface.layer_interface(hidden_states, aux_inputs)."
+            "layer_type must implement LayerInterface.forward_interface(hidden_states, aux_inputs)."
         )
     return layer_type
 
@@ -198,7 +198,7 @@ def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: Au
             padding_mask=padding_mask,
             input_ids=input_ids,
         )
-    result = layer.layer_interface(hidden_states, inputs)
+    result = layer.forward_interface(hidden_states, inputs)
     output = validate_custom_layer_output(hidden_states, result)
     return reverse.convert(output) if reverse is not None else output
 
@@ -208,7 +208,7 @@ def validate_custom_layer_output(hidden_states: Tensor, result: LayerOutput) -> 
     if not (
         isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], LayerAuxOutputs)
     ):
-        raise TypeError("A custom layer_interface must return (Tensor, LayerAuxOutputs).")
+        raise TypeError("A custom forward_interface must return (Tensor, LayerAuxOutputs).")
     output, aux_outputs = result
     if aux_outputs.bias is not None:
         raise ValueError("A custom hybrid layer must apply its bias before returning.")

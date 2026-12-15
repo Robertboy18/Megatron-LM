@@ -303,7 +303,7 @@ def test_shortcut_preserves_residual_layout_metadata(monkeypatch, residual_repla
         schedules.append(kwargs)
 
     block.register_forward_pre_hook(capture_schedule, with_kwargs=True)
-    output, _ = block.layer_interface(
+    output, _ = block.forward_interface(
         hidden_states,
         AuxInputs(
             attention_mask=attention_mask,
@@ -372,7 +372,7 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
     def quant_context_factory(*_args):
         yield
 
-    monkeypatch.setattr(compute_layer, "layer_interface", compute_forward, raising=False)
+    monkeypatch.setattr(compute_layer, "forward_interface", compute_forward, raising=False)
     monkeypatch.setattr(compute_layer, "core_interface", two_stage)
     monkeypatch.setattr(
         moe_layer.mlp,
@@ -393,7 +393,7 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
     bias = torch.ones(2, 2)
     InferenceMode.set_active()
     try:
-        output, _ = block.layer_interface(
+        output, _ = block.forward_interface(
             hidden_states=hidden_states,
             aux_inputs=AuxInputs(
                 attention_bias=bias,
@@ -619,7 +619,7 @@ def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
             monkeypatch.setattr(block, "_wait_combine", lambda combined_output: combined_output)
 
         hidden_states = torch.arange(1.0, 5.0, requires_grad=True)
-        output, _ = block.layer_interface(
+        output, _ = block.forward_interface(
             hidden_states=hidden_states,
             aux_inputs=AuxInputs(quant_context_factory=quant_context_factory),
         )
@@ -725,7 +725,7 @@ def test_shortcut_norm_recompute_and_offload(monkeypatch):
     def quant_context_factory(*_args):
         yield
 
-    output, _ = block.layer_interface(
+    output, _ = block.forward_interface(
         hidden_states=hidden_states,
         aux_inputs=AuxInputs(quant_context_factory=quant_context_factory),
     )

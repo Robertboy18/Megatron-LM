@@ -83,7 +83,7 @@ if HAVE_TE:
                 pg_collection=pg_collection,
             )
 
-        def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
             """Run the linear replacement through its normal module call."""
             output, bias = self(hidden_states)
             return output, LayerAuxOutputs(bias=bias)
@@ -124,7 +124,7 @@ class ColumnParallelLinearGathered(ColumnParallelLinear, LayerInterface):
             pg_collection=pg_collection,
         )
 
-    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the linear replacement through its normal module call."""
         output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)

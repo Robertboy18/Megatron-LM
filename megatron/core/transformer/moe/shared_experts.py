@@ -209,7 +209,7 @@ class SharedExpertMLP(MLP):
                 SharedExpertMLP.stream = torch.cuda.Stream()
             self.stream = SharedExpertMLP.stream
 
-    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Shared experts apply their bias inside the module."""
         return self(hidden_states), LayerAuxOutputs()
 

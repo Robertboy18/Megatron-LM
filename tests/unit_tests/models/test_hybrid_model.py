@@ -541,7 +541,7 @@ class TestHybridModel:
 
     def test_forward_propagates_mtp_input_mask(self, mocker):
         class CaptureMTP(torch.nn.Module):
-            layer_interface = MultiTokenPredictionBlock.layer_interface
+            forward_interface = MultiTokenPredictionBlock.forward_interface
 
             prepare_inputs = MultiTokenPredictionBlock.prepare_inputs
 

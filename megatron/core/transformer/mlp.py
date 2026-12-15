@@ -296,7 +296,7 @@ class MLP(MegatronModule, LayerInterface):
             name=(name + ".linear_fc2") if name is not None else None,
         )
 
-    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Map shared inputs to this core's forward call."""
         output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)

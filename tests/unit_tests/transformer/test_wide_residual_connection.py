@@ -77,7 +77,7 @@ class _AdditiveAttention(nn.Module):
         del args, kwargs
         self.last_hidden_size = None
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         self.last_hidden_size = hidden_states.shape[-1]
         bias = torch.ones(
             hidden_states.shape[-1], device=hidden_states.device, dtype=hidden_states.dtype
@@ -91,7 +91,7 @@ class _AdditiveMLP(nn.Module):
         del args, kwargs
         self.last_hidden_size = None
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         self.last_hidden_size = hidden_states.shape[-1]
         return 3.0 * hidden_states, LayerAuxOutputs()
 
@@ -102,7 +102,7 @@ class _ParameterizedAttention(nn.Module):
         del args, kwargs
         self.scale = nn.Parameter(torch.randn(()))
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         return self.scale * hidden_states, LayerAuxOutputs()
 
 
@@ -112,7 +112,7 @@ class _ParameterizedMLP(nn.Module):
         del args, kwargs
         self.scale = nn.Parameter(torch.randn(()))
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         return self.scale * hidden_states, LayerAuxOutputs()
 
 

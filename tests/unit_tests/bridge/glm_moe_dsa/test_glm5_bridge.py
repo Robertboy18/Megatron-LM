@@ -1016,7 +1016,7 @@ def test_mtp_layer_leaves_the_mhc_stream_reduction_to_the_mtp_block(
         lambda hidden_states: postprocessed.append(hidden_states) or hidden_states[..., :2]
     )
 
-    output, _ = layer.layer_interface(
+    output, _ = layer.forward_interface(
         torch.zeros(3, 1, 8), AuxInputs(mtp=MTPConditioning(decoder_input=torch.zeros(3, 1, 8)))
     )
 

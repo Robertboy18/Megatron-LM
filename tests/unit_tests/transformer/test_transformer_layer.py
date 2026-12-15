@@ -237,7 +237,7 @@ class TestParallelTransformerLayer:
                 return x, None
 
         class FeedForward(torch.nn.Module):
-            def layer_interface(self, x, aux_inputs):
+            def forward_interface(self, x, aux_inputs):
                 seen.append(aux_inputs)
                 return x, LayerAuxOutputs()
 
@@ -258,7 +258,7 @@ class TestParallelTransformerLayer:
             input_ids=mask,
             padding_mask=inputs.padding_mask,
         )
-        bundled, _ = layer.layer_interface(hidden, inputs)
+        bundled, _ = layer.forward_interface(hidden, inputs)
         torch.testing.assert_close(flat, bundled)
         assert context is hidden
         assert len(seen) == 2

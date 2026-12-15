@@ -879,7 +879,7 @@ class TECudaGraphHyperConnectionTransformerLayerMixin(TECudaGraphTransformerLaye
                 "owns the carried state."
             )
         nvtx_range_push(suffix="self_attention")
-        attention_output, aux_outputs = self.self_attention.layer_interface(
+        attention_output, aux_outputs = self.self_attention.forward_interface(
             input_layernorm_output,
             AuxInputs(
                 attention_mask=attention_mask,

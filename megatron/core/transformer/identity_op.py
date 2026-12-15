@@ -31,7 +31,7 @@ class IdentityOp(torch.nn.Module, LayerInterface):
         """Identity placeholders do no floating-point computation."""
         return 0
 
-    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Skip a compute branch while preserving module hooks."""
         return self(hidden_states), LayerAuxOutputs()
 

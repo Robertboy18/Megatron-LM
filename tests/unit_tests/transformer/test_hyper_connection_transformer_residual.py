@@ -52,7 +52,7 @@ class _Branch(nn.Module):
         assert value.shape[-1] == self.hidden_size
         return self.projection(value).sin(), None
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)
 

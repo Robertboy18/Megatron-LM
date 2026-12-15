@@ -1344,7 +1344,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 residual_stream_recompute_context.finalize(output)
             return output, context
 
-    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the complete residual layer through its normal module call."""
         output = self(
             hidden_states,
@@ -1627,7 +1627,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             residual_stream_recompute_context=residual_stream_recompute_context,
         )
 
-    def _call_mlp_layer_interface(
+    def _call_mlp_forward_interface(
         self,
         hidden_states,
         padding_mask,
@@ -1693,7 +1693,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(
-                self._call_mlp_layer_interface,
+                self._call_mlp_forward_interface,
                 self.config,
                 self.pg_collection.tp,
                 pre_mlp_layernorm_output,
@@ -1717,7 +1717,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 # Set the residual for fused reduce-scatter + add + layer-norm + all-gather
                 # operation in MLP's fc2.
                 self._set_fc2_residual(residual)
-            mlp_output_with_bias = self._call_mlp_layer_interface(
+            mlp_output_with_bias = self._call_mlp_forward_interface(
                 pre_mlp_layernorm_output, padding_mask=padding_mask, **moe_kwargs
             )
 
@@ -1804,7 +1804,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if replay_topk_idx is not None:
                 chunk_moe_kwargs["replay_topk_idx"] = replay_topk_idx
             outputs.append(
-                self._call_mlp_layer_interface(
+                self._call_mlp_forward_interface(
                     chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs
                 )
             )

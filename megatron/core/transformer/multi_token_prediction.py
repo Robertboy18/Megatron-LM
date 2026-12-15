@@ -2111,7 +2111,7 @@ class MultiTokenPredictionLayer(MegatronModule, LayerInterface):
             # FP8GlobalStateManager.is_first_fp8_module() is True so that the fp8 weight caching
             # can be triggered correctly.
             with transformer_layer_quantization_context:
-                hidden_states, aux_outputs = self.mtp_model_layer.layer_interface(
+                hidden_states, aux_outputs = self.mtp_model_layer.forward_interface(
                     hidden_states, aux_inputs
                 )
                 assert aux_outputs.bias is None, "MTP requires complete residual layers"
@@ -2181,7 +2181,7 @@ class MultiTokenPredictionLayer(MegatronModule, LayerInterface):
         hidden_states = make_viewless_tensor(
             inp=hidden_states, requires_grad=False, keep_graph=False
         )
-        hidden_states, _ = self.layer_interface(hidden_states, aux_inputs)
+        hidden_states, _ = self.forward_interface(hidden_states, aux_inputs)
         return hidden_states
 
     def _checkpointed_forward(
@@ -2706,7 +2706,7 @@ class MultiTokenPredictionBlock(MegatronModule, LayerInterface):
                 ]
             )
 
-    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the MTP block through the module's normal forward hooks."""
         return self(hidden_states=hidden_states, aux_inputs=aux_inputs), LayerAuxOutputs()
 
@@ -2738,7 +2738,7 @@ class MultiTokenPredictionBlock(MegatronModule, LayerInterface):
         aux_inputs: AuxInputs | None = None,
         **model_inputs: Any,
     ) -> Tensor:
-        """Accept the original positional API or a complete bundle from layer_interface."""
+        """Accept the original positional API or a complete bundle from forward_interface."""
         if hidden_states is None:
             raise ValueError("The MTP block requires hidden states.")
         if aux_inputs is None:
@@ -2857,7 +2857,7 @@ class MultiTokenPredictionBlock(MegatronModule, LayerInterface):
                 padding_mask=padding_mask,
                 mtp=MTPConditioning(decoder_input=layer_decoder_input),
             )
-            hidden_states, _ = layer.layer_interface(hidden_states_input, layer_inputs)
+            hidden_states, _ = layer.forward_interface(hidden_states_input, layer_inputs)
 
             if hidden_state_mixing_enabled:
                 hidden_state_history.append(hidden_states)

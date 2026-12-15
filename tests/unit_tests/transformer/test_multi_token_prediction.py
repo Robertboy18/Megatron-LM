@@ -195,7 +195,7 @@ def test_gpt_passes_mtp_conditioning_and_shared_inputs():
     rotary = torch.randn_like(hidden_states)
     bias = torch.randn(1, 1, 2, 2)
 
-    def layer_interface(states, aux_inputs):
+    def forward_interface(states, aux_inputs):
         assert states is hidden_states
         assert aux_inputs.mtp.input_ids is input_ids
         assert aux_inputs.mtp.position_ids is position_ids
@@ -210,7 +210,7 @@ def test_gpt_passes_mtp_conditioning_and_shared_inputs():
         share_embeddings_and_output_weights=False,
         post_process=False,
         embedding=object(),
-        mtp=types.SimpleNamespace(layer_interface=layer_interface),
+        mtp=types.SimpleNamespace(forward_interface=forward_interface),
     )
     output = GPTModel._postprocess(
         model,
@@ -230,7 +230,7 @@ def test_gpt_passes_mtp_conditioning_and_shared_inputs():
 def test_single_position_forwards_aux_inputs():
     layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
     torch.nn.Module.__init__(layer)
-    layer.config = types.SimpleNamespace(recompute_granularity="full")
+    layer.config = types.SimpleNamespace(recompute_granularity="full", sequence_parallel=False)
     layer.eval()
     context = object()
     hidden_states = torch.ones(2, 1, 4)
@@ -617,7 +617,7 @@ class TestMultiTokenPredictionLayer:
                 seen_masks.append(mtp.mtp_input_mask)
                 return super()._get_embeddings(mtp, padding_mask, packed_seq_params)
 
-            def layer_interface(self, hidden_states, aux_inputs):
+            def forward_interface(self, hidden_states, aux_inputs):
                 seen_inputs.append(hidden_states.clone())
                 assert aux_inputs.mtp.decoder_input is input_ids
                 assert aux_inputs.mtp.input_ids is None and aux_inputs.mtp.position_ids is None
@@ -731,7 +731,7 @@ class TestMultiTokenPredictionLayer:
 
         class _IncrementLayer(_PassthroughMTPEmbeddings):
 
-            def layer_interface(self, hidden_states, aux_inputs):
+            def forward_interface(self, hidden_states, aux_inputs):
                 seen_inputs.append(hidden_states.clone())
                 return hidden_states + 10, LayerAuxOutputs()
 
@@ -1158,7 +1158,7 @@ class TestMultiTokenPredictionLayer:
                 input_ids=input_ids, position_ids=position_ids, embedding=fake_embedding
             ),
         )
-        mtp.layer_interface(hidden_states, inputs)
+        mtp.forward_interface(hidden_states, inputs)
         assert inputs.padding_mask is padding_mask
 
         expected_padding_mask = padding_mask
@@ -1289,7 +1289,7 @@ class TestMultiTokenPredictionLayer:
         # nn.Module since it is assigned as a child module of the layer.
         class _IdentityMTPLayer(torch.nn.Module):
 
-            def layer_interface(self, hidden_states, aux_inputs):
+            def forward_interface(self, hidden_states, aux_inputs):
                 assert aux_inputs.input_ids is None
                 assert aux_inputs.mtp is None
                 return hidden_states, LayerAuxOutputs()
@@ -2061,7 +2061,7 @@ class TestMTPHiddenStateRollUnderParallelism:
         class _TokenCountingLayer(_PassthroughMTPEmbeddings):
             """Stands in for an MTP layer: advances the state by exactly one token."""
 
-            def layer_interface(self, hidden_states, aux_inputs):
+            def forward_interface(self, hidden_states, aux_inputs):
                 layer_inputs.append(hidden_states.detach().clone())
                 return hidden_states + 1, LayerAuxOutputs()
 
@@ -4463,7 +4463,7 @@ class TestMultiTokenPredictionHybrid:
         layer._proj_and_transformer_layer = types.MethodType(inner_forward, layer)
         layer._checkpointed_forward = types.MethodType(outer_forward, layer)
 
-        output, _ = layer.layer_interface(
+        output, _ = layer.forward_interface(
             hidden_states,
             AuxInputs(padding_mask=padding_mask, mtp=MTPConditioning(decoder_input=decoder_input)),
         )
@@ -4786,7 +4786,7 @@ class TestMultiTokenPredictionHybrid:
         }
         metric_avg_group = object()
 
-        def decoder_layer_interface(decoder_hidden_states, aux_inputs):
+        def decoder_forward_interface(decoder_hidden_states, aux_inputs):
             output = (
                 decoder_hidden_states.unwrap()
                 if hasattr(decoder_hidden_states, "unwrap")
@@ -4802,7 +4802,7 @@ class TestMultiTokenPredictionHybrid:
             return torch.cat((decoder_hidden_states, decoder_hidden_states + 100.0), dim=0)
 
         class MTPStub:
-            layer_interface = MultiTokenPredictionBlock.layer_interface
+            forward_interface = MultiTokenPredictionBlock.forward_interface
 
             def __init__(self):
                 self.forward_impl = mtp
@@ -4845,7 +4845,7 @@ class TestMultiTokenPredictionHybrid:
             hybrid_layer_config_list=None,
             _has_custom_layers=False,
             position_embedding_type='none',
-            decoder=types.SimpleNamespace(layer_interface=decoder_layer_interface),
+            decoder=types.SimpleNamespace(forward_interface=decoder_forward_interface),
             share_embeddings_and_output_weights=False,
             mtp_process=True,
             embedding=None,

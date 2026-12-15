@@ -122,7 +122,7 @@ def test_external_config_rejects_invalid_layer_binding(bad_type):
         parse_hybrid_layer_config_list([InvalidGainConfig.from_config(_root_config())])
 
 
-def test_custom_layer_requires_layer_interface():
+def test_custom_layer_requires_forward_interface():
     class LegacyLayer(MegatronModule):
         def forward(self, hidden_states, **kwargs):
             return hidden_states
@@ -251,14 +251,14 @@ def test_custom_layer_preserves_packing_and_forward_hooks():
     layer.register_forward_hook(lambda module, args, output: (output[0] * 2, output[1]))
     hidden = torch.randn(4, 1, config.hidden_size)
     inputs = AuxInputs(packed_seq_params=PackedSeqParams(qkv_format="thd"))
-    output, _ = layer.layer_interface(hidden, inputs)
+    output, _ = layer.forward_interface(hidden, inputs)
     assert layer.last_forward_inputs is inputs
     torch.testing.assert_close(output, hidden * config.gain_init * 2)
 
 
 @pytest.mark.parametrize("result", [torch.ones(2), (torch.ones(2),), (torch.ones(2), None)])
-def test_custom_layer_interface_rejects_invalid_output(result):
-    with pytest.raises(TypeError, match="layer_interface must return"):
+def test_custom_forward_interface_rejects_invalid_output(result):
+    with pytest.raises(TypeError, match="forward_interface must return"):
         layer_utils.validate_custom_layer_output(torch.ones(2), result)
 
 
@@ -271,9 +271,9 @@ def test_custom_layer_must_complete_the_residual_update():
 
 
 @pytest.mark.parametrize("full_recompute", [False, True])
-def test_custom_layer_interface_eager_and_recompute(gpu_model_parallel, full_recompute):
+def test_custom_forward_interface_eager_and_recompute(gpu_model_parallel, full_recompute):
     class TokenScaleLayer(ExternalGainLayer):
-        def layer_interface(self, hidden_states, aux_inputs):
+        def forward_interface(self, hidden_states, aux_inputs):
             return self(hidden_states, aux_inputs.input_ids), LayerAuxOutputs()
 
         def forward(self, hidden_states, token_ids):

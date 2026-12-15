@@ -877,7 +877,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 mtp_inputs = replace(
                     mtp_inputs, **pack_layer_kwargs(extra_block_kwargs, mtp_inputs)
                 )
-            hidden_states, _ = self.mtp.layer_interface(hidden_states, mtp_inputs)
+            hidden_states, _ = self.mtp.forward_interface(hidden_states, mtp_inputs)
 
         if not self.post_process:
             return hidden_states

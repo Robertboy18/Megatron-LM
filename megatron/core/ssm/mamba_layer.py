@@ -334,7 +334,7 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
 
         return None
 
-    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the complete residual layer through its native entry point."""
         output = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
         return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()

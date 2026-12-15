@@ -59,7 +59,7 @@ def test_split_core_uses_forward_inputs(core_type):
     hook = Mock(return_value=None)
     core.register_forward_hook(hook)
 
-    output, aux_outputs = core.layer_interface(hidden, inputs)
+    output, aux_outputs = core.forward_interface(hidden, inputs)
     assert output is hidden and aux_outputs.bias is bias
     assert core.core_interface(hidden, inputs) is intermediate
     hook.assert_called_once()
@@ -121,7 +121,7 @@ class TestAuxInputsEquivalence:
             x.grad = None
             restore_rng_state(rng)
             if packed:
-                output, aux_outputs = core.layer_interface(x, AuxInputs(**kwargs))
+                output, aux_outputs = core.forward_interface(x, AuxInputs(**kwargs))
                 bias = aux_outputs.bias
             elif attribute == "shared_experts":
                 output, bias = core(x), None

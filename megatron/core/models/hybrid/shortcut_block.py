@@ -501,7 +501,7 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
                 )
 
         with quant_context_factory(self.compute_layer.config, self.attn_layer_idx):
-            compute_output, aux_outputs = self.compute_layer.layer_interface(
+            compute_output, aux_outputs = self.compute_layer.forward_interface(
                 hidden_states, aux_inputs
             )
             assert aux_outputs.bias is None, "ShortcutMoE requires a complete residual layer"
@@ -523,7 +523,7 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
                 moe_unflatten_mbs=moe_unflatten_mbs,
             )
 
-    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Resolve the pair's schedule and pass only per-layer inputs to its children."""
         quant_context_factory = aux_inputs.quant_context_factory
         if quant_context_factory is None:
@@ -614,7 +614,7 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
         paired_state = None  # initialize variable early to make pylint happy
         with quant_context_factory(attn_config, self.attn_layer_idx):
             if inference:
-                attn_layer_output, aux_outputs = self.compute_layer.layer_interface(
+                attn_layer_output, aux_outputs = self.compute_layer.forward_interface(
                     hidden_states, aux_inputs
                 )
                 assert aux_outputs.bias is None, "ShortcutMoE requires a complete residual layer"

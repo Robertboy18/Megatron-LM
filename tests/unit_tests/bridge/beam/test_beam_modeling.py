@@ -507,7 +507,7 @@ class _Branch(torch.nn.Module):
     def forward(self, x, **kwargs):
         return torch.nn.functional.linear(x, self.weight), self.bias
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)
 

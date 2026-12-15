@@ -153,7 +153,7 @@ LayerOutput = tuple[Tensor, LayerAuxOutputs]
 class LayerInterface(Protocol):
     """Common entry point for both compute cores and complete residual layers."""
 
-    def layer_interface(
+    def forward_interface(
         self: Callable[[Tensor, AuxInputs], LayerOutput],
         hidden_states: Tensor,
         aux_inputs: AuxInputs,

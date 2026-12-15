@@ -201,7 +201,7 @@ class HyperConnectionHybridLayer(
             layer.mlp_norm_manager = None
         return output_with_bias, None, layer.hidden_dropout, layer.config.bias_dropout_fusion
 
-    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Adapt stack inputs to the named arguments shared by mHC forward and TE replay."""
         if aux_inputs.recompute.residual_stream_context is not None:
             raise TypeError("Hybrid mHC uses mhc_recompute_manager for recomputation.")

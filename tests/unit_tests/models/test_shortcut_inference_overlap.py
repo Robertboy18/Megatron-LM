@@ -62,7 +62,7 @@ def test_overlap_rejects_unsupported_execution_before_dispatch(monkeypatch, fail
         block.moe_layer.mlp, "dispatch", lambda *args, **kwargs: calls.append(1), raising=False
     )
     with torch.inference_mode(), InferenceMode.active(), pytest.raises(RuntimeError, match=message):
-        block.layer_interface(
+        block.forward_interface(
             hidden_states=torch.ones(4, 1, 8),
             aux_inputs=AuxInputs(
                 inference_context=context, quant_context_factory=lambda *args: nullcontext()
@@ -125,7 +125,7 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     )
 
     class Compute(_FakeCompute):
-        def layer_interface(self, hidden_states, aux_inputs):
+        def forward_interface(self, hidden_states, aux_inputs):
             assert aux_inputs.quant_context_factory is None
             projected = hidden_states + 1
             cache.add_(projected * live_rows.view(rows, 1, 1))
@@ -191,13 +191,13 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     with torch.inference_mode(), InferenceMode.active():
         with torch.cuda.stream(capture_stream):
             for _ in range(3):
-                block.layer_interface(**kwargs)
+                block.forward_interface(**kwargs)
         torch.cuda.current_stream().wait_stream(capture_stream)
         cache.zero_()
         updates.zero_()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=capture_stream):
-            captured, aux_outputs = block.layer_interface(**kwargs)
+            captured, aux_outputs = block.forward_interface(**kwargs)
 
         assert aux_outputs.bias is None
         for step, count in enumerate((3, 7, 2)):
@@ -208,7 +208,7 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
             cache.zero_()
             updates.zero_()
             context.config.inference_shortcut_moe_overlap = False
-            serial, _ = block.layer_interface(**kwargs)
+            serial, _ = block.forward_interface(**kwargs)
             serial_cache = cache.clone()
             torch.testing.assert_close(updates, live_rows)
             cache.zero_()
@@ -241,7 +241,7 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
         pass
 
     class Compute(_FakeCompute):
-        def layer_interface(self, hidden_states, aux_inputs):
+        def forward_interface(self, hidden_states, aux_inputs):
             return record("mixer", hidden_states + 1), LayerAuxOutputs()
 
     monkeypatch.setattr(shortcut_module, "MambaLayer", Compute)
@@ -287,7 +287,7 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     )
     main = torch.cuda.Stream()
     with torch.inference_mode(), InferenceMode.active(), torch.cuda.stream(main):
-        block.layer_interface(
+        block.forward_interface(
             hidden_states=torch.ones(4, 1, config.hidden_size, device="cuda"),
             aux_inputs=AuxInputs(
                 inference_context=context, quant_context_factory=lambda *args: nullcontext()

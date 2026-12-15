@@ -807,7 +807,7 @@ class TestMimoModel:
                     return hidden_states if hidden_states is not None else self.input_tensor
 
             class _IdentityMTPLayer(torch.nn.Module):
-                def layer_interface(self, hidden_states, aux_inputs):
+                def forward_interface(self, hidden_states, aux_inputs):
                     return hidden_states, LayerAuxOutputs()
 
             model.language_model.decoder = _IdentityDecoder()
@@ -927,7 +927,7 @@ class TestMimoModel:
                     return hidden_states if hidden_states is not None else self.input_tensor
 
             class _IdentityMTPLayer(torch.nn.Module):
-                def layer_interface(self, hidden_states, aux_inputs):
+                def forward_interface(self, hidden_states, aux_inputs):
                     return hidden_states, LayerAuxOutputs()
 
             model.language_model.decoder = _IdentityDecoder()

@@ -65,13 +65,13 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
         MultiTokenPredictionLayer,
     ],
 )
-def test_builtin_layer_interface_contract(layer_type):
+def test_builtin_forward_interface_contract(layer_type):
     assert LayerInterface in layer_type.__mro__
-    _assert_layer_signature(layer_type.layer_interface)
-    if layer_type.layer_interface is LayerInterface.layer_interface:
+    _assert_layer_signature(layer_type.forward_interface)
+    if layer_type.forward_interface is LayerInterface.forward_interface:
         _assert_layer_signature(layer_type.forward)
     if issubclass(layer_type, TwoStageAttentionLayer) and (
-        layer_type.layer_interface is TwoStageAttentionLayer.layer_interface
+        layer_type.forward_interface is TwoStageAttentionLayer.forward_interface
         or layer_type.core_interface is TwoStageAttentionLayer.core_interface
     ):
         assert layer_type._call_with_aux_inputs is not TwoStageAttentionLayer._call_with_aux_inputs
@@ -151,7 +151,7 @@ def test_attention_interface_calls_forward_with_hooks():
     inputs = AuxInputs(
         attention_mask=mask, rotary=RotaryInputs(cos_sin=rope), input_ids=torch.arange(2)
     )
-    output, aux = layer.layer_interface(hidden, inputs)
+    output, aux = layer.forward_interface(hidden, inputs)
     assert events == ["pre", "post"] and aux.bias is bias
     (output + aux.bias).sum().backward()
     torch.testing.assert_close(hidden.grad, rope)
@@ -173,7 +173,7 @@ def test_graph_receives_flat_tensor_inputs(result_as_tuple):
         return (hidden,) if result_as_tuple else hidden
 
     layer.cudagraph_manager = replay
-    output, aux = layer.layer_interface(hidden, AuxInputs(rotary=RotaryInputs(cos_sin=rope)))
+    output, aux = layer.forward_interface(hidden, AuxInputs(rotary=RotaryInputs(cos_sin=rope)))
     assert output is hidden and aux.bias is None
 
 

@@ -64,7 +64,7 @@ def estimate_layer_flops(
 
 def call_layer_for_bda(layer: LayerInterface, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
     """Pass a bare activation to identity BDA and an output/bias pair to active branches."""
-    output, aux_outputs = layer.layer_interface(hidden_states, aux_inputs)
+    output, aux_outputs = layer.forward_interface(hidden_states, aux_inputs)
     return output if isinstance(layer, IdentityOp) else (output, aux_outputs.bias)
 
 
@@ -87,7 +87,7 @@ class TwoStageAttentionLayer(LayerInterface):
         """Call the supplied full or pre-projection function with this core's inputs."""
         raise NotImplementedError
 
-    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the full module through its hooks and expose any deferred projection bias."""
         output, bias = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
         return output, LayerAuxOutputs(bias=bias)

@@ -59,7 +59,7 @@ def test_block_rolls_precomputed_embeddings_with_runtime_cp(with_mask):
         def _get_precomputed_embeddings(self, decoder_input):
             return decoder_input
 
-        def layer_interface(self, hidden_states, aux_inputs):
+        def forward_interface(self, hidden_states, aux_inputs):
             seen.append((aux_inputs.mtp.decoder_input.clone(), aux_inputs.padding_mask))
             return hidden_states, LayerAuxOutputs()
 

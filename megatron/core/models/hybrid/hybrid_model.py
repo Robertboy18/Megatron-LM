@@ -1033,7 +1033,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             input_ids=hash_input_ids,
         )
         with backbone_context:
-            hidden_states, decoder_outputs = self.decoder.layer_interface(
+            hidden_states, decoder_outputs = self.decoder.forward_interface(
                 decoder_input, decoder_aux_inputs
             )
 
@@ -1077,7 +1077,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 cp_batch=cp_batch,
                 embedding=self.embedding,
             )
-            mtp_hidden_states, _ = self.mtp.layer_interface(mtp_hidden_states, mtp_aux_inputs)
+            mtp_hidden_states, _ = self.mtp.forward_interface(mtp_hidden_states, mtp_aux_inputs)
 
         if not self.post_process:
             return mtp_hidden_states if mtp_forward_ran else hidden_states

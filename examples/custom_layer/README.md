@@ -36,7 +36,7 @@ Success: HybridModel ran forward/backward and updated the custom layer.
    the supplied process groups when a custom layer needs a different context-parallel
    layout. The constructor also accepts `pp_layer_offset`, `is_mtp_layer`,
    `mtp_layer_number`, and `name`.
-2. **Implement `forward`.** The inherited `layer_interface` calls the module
+2. **Implement `forward`.** The inherited `forward_interface` calls the module
    through PyTorch's forward hooks. Return a tensor with the same shape as
    `hidden_states` and an empty `LayerAuxOutputs`. Apply any bias inside the layer.
 
@@ -84,7 +84,7 @@ only. The custom layer owns any normalization or residual connection it needs.
 ## Migrating existing custom layers
 
 Import the interface types from `megatron.core.transformer.layer_interface`.
-HybridStack now calls `layer_interface(hidden_states, aux_inputs)` on every custom
+HybridStack now calls `forward_interface(hidden_states, aux_inputs)` on every custom
 layer. If your `forward` accepts separate keyword arguments and returns a single
 tensor, migrate to the bundled `forward` shown above or add an adapter.
 
@@ -92,7 +92,7 @@ For example, a layer that needs only a padding mask can keep its existing
 `forward` and preserve module hooks by calling `self` inside the adapter.
 
 ```python
-def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
     output = self(hidden_states, padding_mask=aux_inputs.padding_mask)
     return output, LayerAuxOutputs()
 ```

@@ -242,7 +242,7 @@ class _TransformerBranch(MegatronModule, LayerInterface):
         del args, kwargs
         self.projection = nn.Linear(config.hidden_size, config.hidden_size)
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         self.received_inputs = aux_inputs
         output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)
@@ -811,7 +811,7 @@ class TestResidualStreamRecomputeIntegration:
                 input_ids=torch.arange(12, device="cuda").reshape(3, 4),
                 recompute=RecomputeInputs(residual_stream_context=context),
             )
-            output, _ = layer.layer_interface(hidden_states, inputs)
+            output, _ = layer.forward_interface(hidden_states, inputs)
             assert layer.self_attention.received_inputs.attention_mask is inputs.attention_mask
             assert layer.mlp.received_inputs.padding_mask is inputs.padding_mask
         else:
@@ -940,7 +940,7 @@ class TestResidualStreamRecomputeIntegration:
         context = build_residual_stream_recompute_plan(1, 1)[0]
         if bundled:
             inputs = AuxInputs(recompute=RecomputeInputs(residual_stream_context=context))
-            recomputed_output, _ = recomputed.layer_interface(recomputed_input, inputs)
+            recomputed_output, _ = recomputed.forward_interface(recomputed_input, inputs)
         else:
             recomputed_output = recomputed(
                 recomputed_input, residual_stream_recompute_context=context

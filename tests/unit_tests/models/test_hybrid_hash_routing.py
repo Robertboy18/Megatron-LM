@@ -126,12 +126,12 @@ class RecordingNonTransformerLayer(torch.nn.Module):
         self.num_calls += 1
         return hidden_states
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         return self(hidden_states), LayerAuxOutputs()
 
 
 class RecordingDecoder:
-    layer_interface = HybridStack.layer_interface
+    forward_interface = HybridStack.forward_interface
 
     def __init__(self):
         self.kwargs = None
@@ -149,7 +149,7 @@ class RecordingMoE(torch.nn.Module):
         super().__init__()
         self.calls = []
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward_interface(self, hidden_states, aux_inputs):
         self.calls.append((aux_inputs.padding_mask, aux_inputs.input_ids))
         return hidden_states, LayerAuxOutputs()
 
@@ -260,7 +260,7 @@ def test_hybrid_stack_reuses_aux_inputs_within_each_forward(monkeypatch, recompu
     global_rope = torch.randn(4, 1, 1, 4)
 
     class RecordingLayer(RecordingNonTransformerLayer):
-        def layer_interface(self, hidden_states, aux_inputs):
+        def forward_interface(self, hidden_states, aux_inputs):
             observed.append(aux_inputs)
             return hidden_states, LayerAuxOutputs()
 
@@ -319,7 +319,7 @@ def test_hybrid_stack_scopes_chunkwise_metadata_before_layer_calls(monkeypatch, 
             super().__init__(layer_number)
             self.calls = []
 
-        def layer_interface(self, hidden_states, aux_inputs):
+        def forward_interface(self, hidden_states, aux_inputs):
             self.calls.append(aux_inputs.packed_sequence_cp_metadata)
             return hidden_states, LayerAuxOutputs()
 
@@ -366,7 +366,7 @@ def test_hybrid_mhc_wrapper_passes_ids_and_recompute_manager_to_mlp_branch():
     hidden_states = torch.randn(4, 2, 8, requires_grad=True)
     input_ids = torch.arange(8).reshape(2, 4)
 
-    output, _ = wrapped_layer.layer_interface(
+    output, _ = wrapped_layer.forward_interface(
         hidden_states,
         AuxInputs(input_ids=input_ids, recompute=RecomputeInputs(mhc_manager=manager)),
     )
@@ -384,7 +384,7 @@ def test_hybrid_mhc_wrapper_discards_managed_pre_mlp_norm_checkpoint():
     manager = SimpleNamespace(is_last_layer_in_recompute_block=False)
     hidden_states = torch.randn(4, 2, 8, requires_grad=True)
 
-    wrapped_layer.layer_interface(
+    wrapped_layer.forward_interface(
         hidden_states,
         AuxInputs(
             recompute=RecomputeInputs(mhc_manager=manager), input_ids=torch.arange(8).reshape(2, 4)

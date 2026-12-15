@@ -664,7 +664,7 @@ class HybridStack(MegatronModule, LayerInterface):
                 layer_inputs = self._prepare_layer_inputs(
                     physical_idx, inputs, mhc_manager, is_shortcut=is_shortcut
                 )
-                output, aux = layer.layer_interface(hidden_states, layer_inputs)
+                output, aux = layer.forward_interface(hidden_states, layer_inputs)
                 assert aux.bias is None, "HybridStack requires complete residual layers"
 
         if not is_shortcut:
@@ -677,7 +677,7 @@ class HybridStack(MegatronModule, LayerInterface):
                 context.finalize(output)
         return output
 
-    def layer_interface(
+    def forward_interface(
         self, hidden_states: Tensor | WrappedTensor | None, aux_inputs: AuxInputs
     ) -> LayerOutput:
         """Run the decoder or a nested MTP stack through its native forward."""
