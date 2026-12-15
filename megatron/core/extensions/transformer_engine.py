@@ -4009,6 +4009,8 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 self._grouped_linear_kwargs["split_alignment"] = (
                     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT
                 )
+            # Weight conversions see only FC1, so FC1 carries its own row layout.
+            self.linear_fc1.glu_interleave_size = self.fc1_glu_interleave_size()
 
         def _reset_fused_impl(self) -> None:
             """Discard both cached execution views."""
