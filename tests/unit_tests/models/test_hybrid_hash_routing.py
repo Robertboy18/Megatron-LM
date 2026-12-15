@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -19,8 +19,10 @@ from megatron.core.models.hybrid.hybrid_model import (
     _validate_hash_moe_pipeline_placement,
 )
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, RecomputeInputs
 from megatron.core.transformer.moe import router as router_module
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.moe.router import TopKRouter
@@ -30,6 +32,7 @@ from megatron.core.transformer.multi_token_prediction import (
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.typed_torch import copy_signature
 from megatron.core.utils import WrappedTensor
 
 
@@ -48,6 +51,7 @@ class RecordingTransformerLayer(TransformerLayer):
         if cuda_graph_impl == "transformer_engine":
             self.te_cuda_graphs = [object()]
 
+    @copy_signature(TransformerLayer.forward)
     def forward(self, hidden_states, **kwargs):
         self.calls.append(kwargs)
         return hidden_states, None
@@ -122,8 +126,13 @@ class RecordingNonTransformerLayer(torch.nn.Module):
         self.num_calls += 1
         return hidden_states
 
+    def layer_interface(self, hidden_states, aux_inputs):
+        return self(hidden_states), LayerAuxOutputs()
+
 
 class RecordingDecoder:
+    layer_interface = HybridStack.layer_interface
+
     def __init__(self):
         self.kwargs = None
 
@@ -140,9 +149,9 @@ class RecordingMoE(torch.nn.Module):
         super().__init__()
         self.calls = []
 
-    def forward(self, hidden_states, padding_mask=None, input_ids=None, packed_seq_params=None):
-        self.calls.append((padding_mask, input_ids))
-        return hidden_states, None
+    def layer_interface(self, hidden_states, aux_inputs):
+        self.calls.append((aux_inputs.padding_mask, aux_inputs.input_ids))
+        return hidden_states, LayerAuxOutputs()
 
 
 class SizeOneGroup:
@@ -172,12 +181,13 @@ def wrap_with_passthrough_mhc(inner_layer):
         fp32_residual_connection=False, params_dtype=None, cuda_graph_impl="none"
     )
     wrapper.inner_layer = inner_layer
+    wrapper._is_custom_layer = False
     wrapper.layer_number = inner_layer.layer_number
     wrapper.hyper_connection = PassthroughHyperConnection()
     return wrapper
 
 
-def make_stack(layers, **config_overrides):
+def make_stack(layers, *, chunkwise_layers=(), **config_overrides):
     """Use production stack/config initialization; replace only the expensive layers."""
     config = TransformerConfig(
         num_layers=len(layers),
@@ -191,12 +201,15 @@ def make_stack(layers, **config_overrides):
         LayerSymbols.ATTENTION if isinstance(layer, TransformerLayer) else LayerSymbols.MAMBA
         for layer in layers
     )
+    layer_configs = validate_segment_layers(pattern, config)
+    for index in chunkwise_layers:
+        layer_configs[index].linear_cp_mode = "chunkwise"
     group = SizeOneGroup()
     with mock.patch("megatron.core.models.hybrid.hybrid_block.build_module", side_effect=layers):
         return HybridStack(
             config=config,
             submodules=submodules,
-            layer_config_list=validate_segment_layers(pattern, config),
+            layer_config_list=layer_configs,
             post_process=False,
             post_layer_norm=False,
             pg_collection=SimpleNamespace(pp=group, tp=group, cp=group, tp_cp=group),
@@ -212,51 +225,138 @@ def run_stack(stack, input_ids):
     return output
 
 
-def test_hybrid_stack_forwards_input_ids_only_to_transformer_layers():
-    transformer_layer = RecordingTransformerLayer()
-    learned_transformer_layer = RecordingTransformerLayer(layer_number=2, is_hash_layer=False)
-    non_transformer_layer = RecordingNonTransformerLayer()
-    stack = make_stack([transformer_layer, learned_transformer_layer, non_transformer_layer])
-    input_ids = torch.arange(8).reshape(2, 4)
+@pytest.mark.parametrize("recompute_method", [None, "uniform", "block"])
+def test_hybrid_stack_shares_ids_across_eager_and_replay(monkeypatch, recompute_method):
+    def checkpoint(function, _distribute_saved_activations, *args, tp_group=None):
+        function(*args)
+        return function(*args)
 
+    monkeypatch.setattr(tensor_parallel, "checkpoint", checkpoint)
+    hash_layer = RecordingTransformerLayer()
+    learned_layer = RecordingTransformerLayer(layer_number=2, is_hash_layer=False)
+    non_transformer_layer = RecordingNonTransformerLayer(layer_number=3)
+    layers = [hash_layer, learned_layer, non_transformer_layer]
+    options = {}
+    if recompute_method:
+        options = dict(
+            recompute_granularity="full", recompute_method=recompute_method, recompute_num_layers=2
+        )
+    stack = make_stack(layers, **options)
+    input_ids = torch.arange(8).reshape(2, 4)
     run_stack(stack, input_ids)
 
-    assert transformer_layer.calls[0]['input_ids'] is input_ids
-    assert 'input_ids' not in learned_transformer_layer.calls[0]
-    assert non_transformer_layer.num_calls == 1
+    for layer in (hash_layer, learned_layer):
+        assert len(layer.calls) == (2 if recompute_method else 1)
+        for call in layer.calls:
+            assert call["input_ids"] is input_ids
+    # Block recompute skips the third layer, uniform includes the final partial chunk.
+    assert non_transformer_layer.num_calls == (2 if recompute_method == "uniform" else 1)
 
 
-def test_hybrid_stack_omits_input_ids_keyword_when_not_provided():
+@pytest.mark.parametrize("recompute", [False, True])
+def test_hybrid_stack_reuses_aux_inputs_within_each_forward(monkeypatch, recompute):
+    observed = []
+    input_ids = torch.arange(8).reshape(2, 4)
+    global_rope = torch.randn(4, 1, 1, 4)
+
+    class RecordingLayer(RecordingNonTransformerLayer):
+        def layer_interface(self, hidden_states, aux_inputs):
+            observed.append(aux_inputs)
+            return hidden_states, LayerAuxOutputs()
+
+    def checkpoint(function, _distribute_saved_activations, *args, tp_group=None):
+        function(*args)
+        # Replay with fresh tensors to catch references to the original bundle.
+        return function(*(arg.clone() if isinstance(arg, torch.Tensor) else arg for arg in args))
+
+    monkeypatch.setattr(tensor_parallel, "checkpoint", checkpoint)
+    options = {}
+    if recompute:
+        options = dict(
+            recompute_granularity="full", recompute_method="uniform", recompute_num_layers=2
+        )
+    stack = make_stack([RecordingLayer(1), RecordingLayer(2)], **options)
+    stack(
+        torch.randn(4, 2, 8, requires_grad=True),
+        attention_mask=torch.zeros(2, 1, 4, 4, dtype=torch.bool),
+        padding_mask=torch.zeros(2, 4, dtype=torch.bool),
+        rotary_pos_emb=(None, global_rope),
+        input_ids=input_ids,
+    )
+
+    assert len(observed) == (4 if recompute else 2)
+    assert observed[0] is observed[1]
+    assert observed[0].input_ids is input_ids
+    assert observed[0].rotary.pos_emb[1] is global_rope
+    assert observed[0].quant_context_factory is None
+    assert observed[0].recompute.residual_stream_plan == ()
+    if recompute:
+        assert observed[2] is observed[3]
+        for field in ("input_ids", "attention_mask", "padding_mask"):
+            original, restored = getattr(observed[0], field), getattr(observed[2], field)
+            assert restored is not original
+            torch.testing.assert_close(restored, original)
+        local, restored_global = observed[2].rotary.pos_emb
+        assert local is None and restored_global is not global_rope
+        torch.testing.assert_close(restored_global, global_rope)
+
+
+def test_hybrid_stack_preserves_absent_ids_as_none():
     transformer_layer = RecordingTransformerLayer()
     stack = make_stack([transformer_layer])
 
     run_stack(stack, input_ids=None)
 
-    assert 'input_ids' not in transformer_layer.calls[0]
+    assert transformer_layer.calls[0]['input_ids'] is None
 
 
-def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature(monkeypatch):
+@pytest.mark.parametrize("recompute_method", [None, "uniform", "block"])
+def test_hybrid_stack_scopes_chunkwise_metadata_before_layer_calls(monkeypatch, recompute_method):
+    metadata = object()
+
+    class RecordingMetadataLayer(RecordingNonTransformerLayer):
+        def __init__(self, layer_number):
+            super().__init__(layer_number)
+            self.calls = []
+
+        def layer_interface(self, hidden_states, aux_inputs):
+            self.calls.append(aux_inputs.packed_sequence_cp_metadata)
+            return hidden_states, LayerAuxOutputs()
+
+    layers = [RecordingMetadataLayer(i + 1) for i in range(3)]
+    config_overrides = (
+        dict(
+            recompute_granularity="full", recompute_method=recompute_method, recompute_num_layers=3
+        )
+        if recompute_method is not None
+        else {}
+    )
+    stack = make_stack(layers, chunkwise_layers=(1,), **config_overrides)
+    # Stub metadata construction to exercise routing without a multi-rank CP setup.
+    stack.cp_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
     monkeypatch.setattr(
-        tensor_parallel,
-        "checkpoint",
-        lambda function, _distribute_saved_activations, *args, tp_group=None: function(*args),
+        "megatron.core.models.hybrid.hybrid_block.build_packed_sequence_cp_metadata",
+        lambda *args, **kwargs: metadata,
     )
-    transformer_layer = RecordingTransformerLayer()
-    learned_transformer_layer = RecordingTransformerLayer(layer_number=2, is_hash_layer=False)
-    non_transformer_layer = RecordingNonTransformerLayer()
-    stack = make_stack(
-        [transformer_layer, learned_transformer_layer, non_transformer_layer],
-        recompute_granularity="full",
-        recompute_method="uniform",
-        recompute_num_layers=3,
+
+    def checkpoint(function, _distribute_saved_activations, *args, tp_group=None):
+        function(*args)
+        return function(*args)  # Replay must reconstruct the same per-layer inputs.
+
+    monkeypatch.setattr(tensor_parallel, "checkpoint", checkpoint)
+    hidden_states = torch.randn(4, 2, 8, requires_grad=True)
+    stack(
+        hidden_states,
+        attention_mask=None,
+        packed_seq_params=PackedSeqParams(seq_idx=torch.zeros(8, dtype=torch.int32)),
     )
-    input_ids = torch.arange(8).reshape(2, 4)
-
-    run_stack(stack, input_ids)
-
-    assert transformer_layer.calls[0]['input_ids'] is input_ids
-    assert 'input_ids' not in learned_transformer_layer.calls[0]
-    assert non_transformer_layer.num_calls == 1
+    for index, layer in enumerate(layers):
+        assert len(layer.calls) == (1 if recompute_method is None else 2)
+        for call in layer.calls:
+            if index == 1:
+                assert call is metadata
+            else:
+                assert call is None
 
 
 def test_hybrid_mhc_wrapper_passes_ids_and_recompute_manager_to_mlp_branch():
@@ -266,8 +366,9 @@ def test_hybrid_mhc_wrapper_passes_ids_and_recompute_manager_to_mlp_branch():
     hidden_states = torch.randn(4, 2, 8, requires_grad=True)
     input_ids = torch.arange(8).reshape(2, 4)
 
-    output, _ = wrapped_layer(
-        hidden_states, attention_mask=None, mhc_recompute_manager=manager, input_ids=input_ids
+    output, _ = wrapped_layer.layer_interface(
+        hidden_states,
+        AuxInputs(input_ids=input_ids, recompute=RecomputeInputs(mhc_manager=manager)),
     )
 
     assert output.shape == hidden_states.shape
@@ -283,11 +384,11 @@ def test_hybrid_mhc_wrapper_discards_managed_pre_mlp_norm_checkpoint():
     manager = SimpleNamespace(is_last_layer_in_recompute_block=False)
     hidden_states = torch.randn(4, 2, 8, requires_grad=True)
 
-    wrapped_layer(
+    wrapped_layer.layer_interface(
         hidden_states,
-        attention_mask=None,
-        mhc_recompute_manager=manager,
-        input_ids=torch.arange(8).reshape(2, 4),
+        AuxInputs(
+            recompute=RecomputeInputs(mhc_manager=manager), input_ids=torch.arange(8).reshape(2, 4)
+        ),
     )
 
     inner_layer.pre_mlp_norm_checkpoint.discard_output_and_register_recompute.assert_called_once()
@@ -344,7 +445,7 @@ def test_hybrid_model_passes_ids_to_decoder_only_for_hash_routing(
     assert output is hidden_states
     assert config.hash_moe_vocab_size == 128
     expected_input_ids = input_ids if expects_input_ids else None
-    assert decoder.kwargs['input_ids'] is expected_input_ids
+    assert decoder.kwargs["input_ids"] is expected_input_ids
 
 
 @pytest.mark.parametrize("pre_process", [True, False])
@@ -597,34 +698,36 @@ def test_hybrid_static_inference_without_token_ids(pre_process, cuda_graph_impl,
     assert output is hidden_states
 
 
-def test_chunked_hash_moe_keeps_ids_and_padding_aligned():
+@pytest.mark.parametrize("packed", [False, True])
+def test_chunked_hash_moe_keeps_ids_and_padding_aligned(packed):
     moe = RecordingMoE()
-    layer = SimpleNamespace(
-        config=SimpleNamespace(
-            mlp_chunks_for_prefill=1,
-            mlp_chunks_for_training=2,
-            transformer_impl="local",
-            inference_fuse_tp_communication=False,
-        ),
-        training=True,
-        mlp=moe,
-        is_moe_layer=True,
-        recompute_mlp=False,
+    layer = TransformerLayer.__new__(TransformerLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = SimpleNamespace(
+        mlp_chunks_for_prefill=1,
+        mlp_chunks_for_training=2,
+        transformer_impl="local",
+        inference_fuse_tp_communication=False,
     )
-    layer._run_mlp_in_chunks = MethodType(TransformerLayer._run_mlp_in_chunks, layer)
+    layer.mlp = moe
+    layer.is_moe_layer = True
+    layer.recompute_mlp = False
     hidden_states = torch.randn(4, 2, 8)
     input_ids = torch.arange(8).reshape(2, 4)
     padding_mask = torch.tensor(
         [[False, False, True, True], [False, True, False, True]], dtype=torch.bool
     )
 
-    output, bias = TransformerLayer._run_mlp(
-        layer,
+    if packed:
+        hidden_states = hidden_states.transpose(0, 1).reshape(8, 1, 8)
+    layer._pre_mlp_layernorm_and_residual = mock.Mock(
+        return_value=(hidden_states, hidden_states, ())
+    )
+    (output, bias), _ = layer._forward_mlp_output_with_bias(
         hidden_states,
-        hidden_states,
-        padding_mask,
-        inference_context=None,
-        input_ids=input_ids,
+        padding_mask=padding_mask.reshape(1, 8) if packed else padding_mask,
+        input_ids=input_ids.reshape(1, 8) if packed else input_ids,
+        packed_seq_params=PackedSeqParams(tokens_per_sample=4) if packed else None,
     )
 
     assert bias is None

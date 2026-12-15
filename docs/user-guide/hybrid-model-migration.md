@@ -426,6 +426,28 @@ state-dict differences:
 - Expand per-layer settings such as attention-window schedules to the full
   HybridModel pattern.
 
+Import `AuxInputs`, `LayerInterface`, and `LayerAuxOutputs` from
+`megatron.core.transformer.layer_interface`. Custom HybridStack layers must implement
+`layer_interface(hidden_states, aux_inputs)`. Inherit `LayerInterface` to call
+`forward(self, hidden_states, aux_inputs: AuxInputs)` through PyTorch's module hooks.
+If your existing `forward` takes separate keyword arguments or returns a single tensor,
+override `layer_interface` as shown in the [custom layer example](../../examples/custom_layer/README.md#migrating-existing-custom-layers).
+
+A custom layer owns the full residual update. Apply any bias inside the layer,
+preserve the input shape, and return `(hidden_states, LayerAuxOutputs())`.
+Only compute cores that defer the bias addition to their caller should populate
+`LayerAuxOutputs.bias`.
+
+For a compute core with a separate output projection, inherit `TwoStageAttentionLayer` and
+implement `_call_with_aux_inputs` once. It maps the shared inputs to either the
+module call for `layer_interface` or the pre-projection stage for `core_interface`.
+Both native entry points must accept the same arguments.
+
+`AuxInputs` is a frozen dataclass. HybridStack and MTP pass it through to their
+inner layers. When a layer changes an input, such as the padding mask for an MTP
+depth or the packed sequence parameters for a context-parallel layout, use
+`dataclasses.replace` to create the inputs for that call.
+
 ### Validate before scaling up
 
 Before starting a long run:

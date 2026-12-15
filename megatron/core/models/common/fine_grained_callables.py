@@ -8,9 +8,11 @@ from functools import partial
 import torch
 
 from megatron.core import tensor_parallel
+from megatron.core.transformer.layer_interface import MTPConditioning
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionLayer,
+    _prepare_mtp_hidden_states,
     get_mtp_layer_offset,
 )
 from megatron.core.transformer.transformer_layer import TransformerLayer, make_viewless_tensor
@@ -58,21 +60,21 @@ def build_mtp_layer_callables(layer):
             node.chunk_state.mtp_hidden_states = [node.detach(chunk) for chunk in chunks]
             hidden_states = chunks[offset]
 
-        input_ids, position_ids, padding_mask, mtp_input_mask, decoder_input, hidden_states = (
-            layer._get_embeddings(
-                input_ids=node.chunk_state.input_ids,
-                position_ids=node.chunk_state.position_ids,
-                embedding=node.chunk_state.model.embedding,
-                hidden_states=hidden_states,
-                packed_seq_params=node.chunk_state.packed_seq_params,
-                padding_mask=node.chunk_state.padding_mask,
-                mtp_input_mask=getattr(node.chunk_state, 'mtp_input_mask', None),
-            )
+        state = node.chunk_state
+        mtp = MTPConditioning(
+            input_ids=state.input_ids,
+            position_ids=state.position_ids,
+            embedding=state.model.embedding,
+            mtp_input_mask=getattr(state, 'mtp_input_mask', None),
         )
-        node.chunk_state.input_ids = input_ids
-        node.chunk_state.position_ids = position_ids
-        node.chunk_state.padding_mask = padding_mask
-        node.chunk_state.mtp_input_mask = mtp_input_mask
+        decoder_input, shifted, state.padding_mask = layer._get_embeddings(
+            mtp, state.padding_mask, state.packed_seq_params
+        )
+        # These fields are saved and restored by the schedule for replay.
+        state.input_ids = shifted.input_ids
+        state.position_ids = shifted.position_ids
+        state.mtp_input_mask = shifted.mtp_input_mask
+        hidden_states = _prepare_mtp_hidden_states(hidden_states)
 
         # MTP Layer Preprocess
         # norm, linear projection and transformer

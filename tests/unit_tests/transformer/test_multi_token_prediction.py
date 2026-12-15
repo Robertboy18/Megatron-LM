@@ -41,12 +41,17 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import multi_token_prediction as mtp_module
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.hyper_connection import learned_output_contract
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    MTPConditioning,
+    RotaryInputs,
+)
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.multi_token_prediction import (
     MTPLossAutoScaler,
     MTPLossLoggingHelper,
     MultiTokenPredictionBlock,
-    MultiTokenPredictionInputs,
     MultiTokenPredictionLayer,
     _initialize_hidden_state_mixing_rng_tracker,
     _mix_hidden_state_history,
@@ -94,6 +99,11 @@ else:
 _SEED = 42
 
 
+class _PassthroughMTPEmbeddings:
+    def _get_embeddings(self, mtp, padding_mask, packed_seq_params):
+        return mtp.input_ids, mtp, padding_mask
+
+
 def _randint_stub(expected_size, make_result):
     """Build a ``torch.randint`` replacement that pins the shape HSM asks for.
 
@@ -127,13 +137,13 @@ def test_checkpointed_forward_uses_layer_tp_group_not_global(precision, monkeypa
 
     def fake_tensor_parallel_checkpoint(function, distribute_saved_activations, *args, tp_group):
         calls.append(("tensor_parallel", tp_group))
-        return function(*args)
+        return function(*(arg.clone() for arg in args))
 
     def fake_te_checkpoint(
         function, distribute_saved_activations, get_rng_tracker, tp_group, *args, **kwargs
     ):
         calls.append(("te", tp_group))
-        return function(*args, **kwargs)
+        return function(*(arg.clone() for arg in args), **kwargs)
 
     monkeypatch.setattr(
         transformer_utils.tensor_parallel, "checkpoint", fake_tensor_parallel_checkpoint
@@ -156,17 +166,99 @@ def test_checkpointed_forward_uses_layer_tp_group_not_global(precision, monkeypa
     object.__setattr__(layer, "config", config)
     object.__setattr__(layer, "tp_group", tp_group)
     object.__setattr__(layer, "is_hybrid_mtp", False)
-    object.__setattr__(
-        layer,
-        "_proj_and_transformer_layer",
-        lambda **kwargs: kwargs["hidden_states"] + kwargs["decoder_input"],
+    rotary = torch.full((2, 1, 4), 3.0)
+    metadata = object()
+
+    def project(hidden_states, aux_inputs, *, decoder_input):
+        assert aux_inputs.rotary.pos_emb[0] is not rotary
+        assert aux_inputs.rotary.pos_emb[1] is None
+        assert aux_inputs.packed_seq_params is metadata
+        return hidden_states + decoder_input + aux_inputs.rotary.pos_emb[0]
+
+    object.__setattr__(layer, "_proj_and_transformer_layer", project)
+    output = layer._checkpointed_forward(
+        torch.ones(2, 1, 4),
+        AuxInputs(rotary=RotaryInputs(pos_emb=(rotary, None)), packed_seq_params=metadata),
+        decoder_input=torch.full((2, 1, 4), 2.0),
     )
 
-    output = layer._checkpointed_forward(torch.ones(2, 1, 4), torch.full((2, 1, 4), 2.0))
+    assert torch.equal(output, torch.full((2, 1, 4), 6.0))
 
-    assert torch.equal(output, torch.full((2, 1, 4), 3.0))
     expected = ("te", tp_group) if precision == "fp4" else ("tensor_parallel", tp_group)
     assert calls == [expected]
+
+
+def test_gpt_passes_mtp_conditioning_and_shared_inputs():
+    hidden_states = torch.ones(2, 1, 4)
+    input_ids = torch.tensor([[1, 2]])
+    position_ids = torch.tensor([[0, 1]])
+    rotary = torch.randn_like(hidden_states)
+    bias = torch.randn(1, 1, 2, 2)
+
+    def layer_interface(states, aux_inputs):
+        assert states is hidden_states
+        assert aux_inputs.mtp.input_ids is input_ids
+        assert aux_inputs.mtp.position_ids is position_ids
+        assert aux_inputs.mtp.embedding is model.embedding
+        assert aux_inputs.input_ids is None
+        assert aux_inputs.inference_context is None
+        assert aux_inputs.rotary.pos_emb is rotary
+        assert aux_inputs.attention_bias is bias
+        return states + 1, LayerAuxOutputs()
+
+    model = types.SimpleNamespace(
+        share_embeddings_and_output_weights=False,
+        post_process=False,
+        embedding=object(),
+        mtp=types.SimpleNamespace(layer_interface=layer_interface),
+    )
+    output = GPTModel._postprocess(
+        model,
+        hidden_states=hidden_states,
+        input_ids=input_ids,
+        position_ids=position_ids,
+        labels=None,
+        rotary_pos_emb=rotary,
+        rotary_pos_cos=None,
+        rotary_pos_sin=None,
+        mtp_in_postprocess=True,
+        extra_block_kwargs={"attention_bias": bias},
+    )
+    torch.testing.assert_close(output, hidden_states + 1)
+
+
+def test_single_position_forwards_aux_inputs():
+    layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = types.SimpleNamespace(recompute_granularity="full")
+    layer.eval()
+    context = object()
+    hidden_states = torch.ones(2, 1, 4)
+    token_ids = torch.tensor([[1, 2]])
+    position_ids = torch.tensor([[4, 5]])
+
+    def embedding(*, input_ids, position_ids):
+        return (input_ids + position_ids).T.unsqueeze(-1).expand_as(hidden_states)
+
+    def project(hidden_states, aux_inputs, *, decoder_input):
+        assert aux_inputs.inference_context is context
+        assert aux_inputs.mtp is None
+        return hidden_states + decoder_input
+
+    calls = []
+    layer.register_forward_pre_hook(lambda module, args: calls.append(args[1]))
+    layer._proj_and_transformer_layer = project
+    output = layer.forward_single_position(
+        hidden_states=hidden_states,
+        next_token_ids=token_ids,
+        position_ids=position_ids,
+        embedding=embedding,
+        inference_context=context,
+    )
+    (inputs,) = calls
+    assert inputs.inference_context is context
+    assert torch.equal(inputs.mtp.decoder_input[:, 0, 0], torch.tensor([5, 7]))
+    assert torch.equal(output[:, 0, 0], torch.tensor([6.0, 8.0]))
 
 
 class TestMultiTokenPredictionLayer:
@@ -519,19 +611,18 @@ class TestMultiTokenPredictionLayer:
         seen_inputs = []
         seen_masks = []
 
-        class _IncrementLayer:
-            def __call__(
-                self,
-                hidden_states,
-                input_ids,
-                position_ids,
-                padding_mask,
-                mtp_input_mask=None,
-                **kwargs,
-            ):
+        class _IncrementLayer(_PassthroughMTPEmbeddings):
+
+            def _get_embeddings(self, mtp, padding_mask, packed_seq_params):
+                seen_masks.append(mtp.mtp_input_mask)
+                return super()._get_embeddings(mtp, padding_mask, packed_seq_params)
+
+            def layer_interface(self, hidden_states, aux_inputs):
                 seen_inputs.append(hidden_states.clone())
-                seen_masks.append(mtp_input_mask)
-                return hidden_states + 1, input_ids, position_ids, padding_mask, mtp_input_mask
+                assert aux_inputs.mtp.decoder_input is input_ids
+                assert aux_inputs.mtp.input_ids is None and aux_inputs.mtp.position_ids is None
+                assert aux_inputs.mtp.mtp_input_mask is None
+                return hidden_states + 1, LayerAuxOutputs()
 
         block = types.SimpleNamespace(
             config=config,
@@ -556,9 +647,10 @@ class TestMultiTokenPredictionLayer:
 
         hidden_states = torch.ones(2, 1, config.hidden_size)
         mtp_input_mask = torch.tensor([[True, False]])
+        input_ids = torch.zeros(1, 2, dtype=torch.long)
         MultiTokenPredictionBlock.forward(
             block,
-            input_ids=torch.zeros(1, 2, dtype=torch.long),
+            input_ids=input_ids,
             position_ids=torch.zeros(1, 2, dtype=torch.long),
             hidden_states=hidden_states,
             attention_mask=torch.ones(1, 1, 2, 2, dtype=torch.bool),
@@ -579,12 +671,20 @@ class TestMultiTokenPredictionLayer:
         )
         seen_embeddings = []
 
-        class _CaptureLayer:
-            def __call__(
-                self, hidden_states, input_ids, position_ids, padding_mask, decoder_input, **kwargs
-            ):
-                seen_embeddings.append(decoder_input.clone())
-                return hidden_states, input_ids, position_ids, padding_mask, None
+        layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
+        torch.nn.Module.__init__(layer)
+        layer.config = config
+        layer.cp_group = layer.tp_group = None
+        layer.mtp_layer_pattern = None
+
+        def capture_precomputed(decoder_input):
+            seen_embeddings.append(decoder_input.clone())
+            return MultiTokenPredictionLayer._get_precomputed_embeddings(layer, decoder_input)
+
+        layer._get_precomputed_embeddings = capture_precomputed
+        layer._proj_and_transformer_layer = (
+            lambda hidden_states, aux_inputs, **kwargs: hidden_states
+        )
 
         block = types.SimpleNamespace(
             config=config,
@@ -596,17 +696,13 @@ class TestMultiTokenPredictionLayer:
             tp_group=None,
             hidden_state_mixing_rng_tracker_name=None,
             sequence_parallel=False,
-            layers=[_CaptureLayer(), _CaptureLayer()],
+            layers=[layer, layer],
         )
         decoder_input = torch.arange(4, dtype=torch.float32).view(4, 1, 1)
+        hidden_states = torch.ones_like(decoder_input)
 
-        MultiTokenPredictionBlock.forward(
-            block,
-            input_ids=None,
-            position_ids=None,
-            hidden_states=torch.ones_like(decoder_input),
-            decoder_input=decoder_input,
-            attention_mask=None,
+        positional_output = MultiTokenPredictionBlock.forward(
+            block, None, None, hidden_states, None, decoder_input=decoder_input
         )
 
         torch.testing.assert_close(
@@ -615,6 +711,15 @@ class TestMultiTokenPredictionLayer:
         torch.testing.assert_close(
             seen_embeddings[1], torch.tensor([2.0, 3.0, 0.0, 0.0]).view(4, 1, 1)
         )
+        keyword_output = MultiTokenPredictionBlock.forward(
+            block,
+            input_ids=None,
+            position_ids=None,
+            hidden_states=hidden_states,
+            attention_mask=None,
+            decoder_input=decoder_input,
+        )
+        torch.testing.assert_close(positional_output, keyword_output)
 
     @pytest.mark.parametrize("packed", [False, True])
     def test_hsm_aligns_history_with_target_tokens(self, monkeypatch, packed):
@@ -624,16 +729,11 @@ class TestMultiTokenPredictionLayer:
         )
         seen_inputs = []
 
-        class _IncrementLayer:
-            def __call__(self, hidden_states, input_ids, position_ids, padding_mask, **kwargs):
+        class _IncrementLayer(_PassthroughMTPEmbeddings):
+
+            def layer_interface(self, hidden_states, aux_inputs):
                 seen_inputs.append(hidden_states.clone())
-                return (
-                    hidden_states + 10,
-                    input_ids,
-                    position_ids,
-                    padding_mask,
-                    kwargs.get("mtp_input_mask"),
-                )
+                return hidden_states + 10, LayerAuxOutputs()
 
         block = types.SimpleNamespace(
             config=config,
@@ -880,21 +980,16 @@ class TestMultiTokenPredictionLayer:
         padding_mask = padding_mask.chunk(tp, dim=-1)[tp_rank].contiguous()
         input_ids = torch.arange(physical[-1], device="cuda").repeat(3, 1).index_select(-1, index)
         position_ids = input_ids.clone()
-        hidden_states = torch.randn(index.numel() // tp, 3, config.hidden_size, device="cuda")
 
         def fake_embedding(input_ids, position_ids):
             return torch.zeros(input_ids.size(1) // tp, 3, config.hidden_size, device="cuda")
 
+        mtp = MTPConditioning(
+            input_ids=input_ids, position_ids=position_ids, embedding=fake_embedding
+        )
         for depth in range(1, 4):
             original_mask = padding_mask.clone()
-            input_ids, position_ids, shifted_mask, _, _, _ = mtp_layer._get_embeddings(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                padding_mask=padding_mask,
-                embedding=fake_embedding,
-                hidden_states=hidden_states,
-                packed_seq_params=packed_seq_params,
-            )
+            _, mtp, shifted_mask = mtp_layer._get_embeddings(mtp, padding_mask, packed_seq_params)
             expected = torch.ones_like(full_mask)
             for start, row_lengths in zip(physical, valid_lengths):
                 for row, length in enumerate(row_lengths):
@@ -925,7 +1020,6 @@ class TestMultiTokenPredictionLayer:
         ).layers[0]
         input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.int64)
         position_ids = torch.arange(input_ids.size(1), dtype=torch.int64).unsqueeze(0)
-        hidden_states = torch.randn(input_ids.size(1), 1, config.hidden_size)
         mtp_input_mask = input_ids != 2 if with_mask else None
         rolled_shapes = []
 
@@ -937,17 +1031,19 @@ class TestMultiTokenPredictionLayer:
             "megatron.core.transformer.multi_token_prediction.roll_tensor", capture_roll
         )
 
-        result = mtp_layer._get_embeddings(
+        inputs = MTPConditioning(
             input_ids=input_ids,
             position_ids=position_ids,
             embedding=lambda input_ids, position_ids: torch.zeros(
                 input_ids.size(1), input_ids.size(0), config.hidden_size
             ),
-            hidden_states=hidden_states,
             mtp_input_mask=mtp_input_mask,
         )
+        _, shifted, padding_mask = mtp_layer._get_embeddings(inputs)
 
-        assert result[2] is None
+        assert padding_mask is None
+        assert shifted.decoder_input is None
+        assert shifted.embedding is inputs.embedding
         assert len(rolled_shapes) == 2  # Token metadata and position IDs.
         expected_metadata_batch = 2 * input_ids.size(0) if with_mask else input_ids.size(0)
         assert rolled_shapes[0][0] == expected_metadata_batch
@@ -1001,25 +1097,23 @@ class TestMultiTokenPredictionLayer:
         )
         mtp_input_mask = (input_ids != 3) & (input_ids != 14)
         position_ids = torch.arange(input_ids.size(1), device="cuda").unsqueeze(0)
-        hidden_states = torch.randn(input_ids.size(1), 1, config.hidden_size, device="cuda")
 
         def fake_embedding(input_ids, position_ids):
             return torch.zeros(
                 input_ids.size(1), input_ids.size(0), config.hidden_size, device="cuda"
             )
 
-        rolled_ids, _, _, rolled_mask, _, _ = mtp_layer._get_embeddings(
+        inputs = MTPConditioning(
             input_ids=input_ids,
             position_ids=position_ids,
             embedding=fake_embedding,
-            hidden_states=hidden_states,
-            packed_seq_params=packed_seq_params,
             mtp_input_mask=mtp_input_mask,
         )
+        _, shifted, _ = mtp_layer._get_embeddings(inputs, packed_seq_params=packed_seq_params)
 
         expected_mask = (expected_ids != 0) & (expected_ids != 3) & (expected_ids != 14)
-        torch.testing.assert_close(rolled_ids, expected_ids)
-        torch.testing.assert_close(rolled_mask, expected_mask)
+        torch.testing.assert_close(shifted.input_ids, expected_ids)
+        torch.testing.assert_close(shifted.mtp_input_mask, expected_mask)
 
     def test_forward_propagates_rolled_padding_mask(self, monkeypatch):
         """Test forward passes rolled padding_mask to transformer path."""
@@ -1032,7 +1126,6 @@ class TestMultiTokenPredictionLayer:
                 required_pgs=['cp', 'tp', 'pp']
             ),
         )
-        mtp_layer = mtp.layers[0]
 
         seq_len = 4
         batch_size = 2
@@ -1041,57 +1134,42 @@ class TestMultiTokenPredictionLayer:
         padding_mask = torch.tensor([[False, False, False, True], [False, False, True, True]])
         hidden_states = torch.randn(seq_len, batch_size, config.hidden_size)
         attention_mask = torch.ones((batch_size, 1, seq_len, seq_len), dtype=torch.bool)
-        seen = {}
+        seen = []
 
         def fake_embedding(input_ids, position_ids):
             return torch.zeros(seq_len, batch_size, config.hidden_size, dtype=hidden_states.dtype)
 
-        def fake_proj_and_transformer_layer(
-            self,
-            hidden_states,
-            decoder_input,
-            attention_mask=None,
-            padding_mask=None,
-            context=None,
-            context_mask=None,
-            rotary_pos_emb=None,
-            rotary_pos_cos=None,
-            rotary_pos_sin=None,
-            attention_bias=None,
-            inference_params=None,
-            packed_seq_params=None,
-            sequence_len_offset=None,
-            packed_seq_params_by_layout=None,
-            cp_layout_plan=None,
-        ):
-            seen["padding_mask"] = padding_mask
+        def fake_proj_and_transformer_layer(self, hidden_states, aux_inputs, *, decoder_input):
+            assert aux_inputs.mtp is None
+            seen.append(aux_inputs.padding_mask)
             return hidden_states
 
-        monkeypatch.setattr(
-            mtp_layer,
-            "_proj_and_transformer_layer",
-            types.MethodType(fake_proj_and_transformer_layer, mtp_layer),
-        )
+        for layer in mtp.layers:
+            monkeypatch.setattr(
+                layer,
+                "_proj_and_transformer_layer",
+                types.MethodType(fake_proj_and_transformer_layer, layer),
+            )
 
-        _, _, _, returned_padding_mask, _ = mtp_layer.forward(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            hidden_states=hidden_states,
+        inputs = AuxInputs(
             attention_mask=attention_mask,
             padding_mask=padding_mask,
-            embedding=fake_embedding,
+            mtp=MTPConditioning(
+                input_ids=input_ids, position_ids=position_ids, embedding=fake_embedding
+            ),
         )
+        mtp.layer_interface(hidden_states, inputs)
+        assert inputs.padding_mask is padding_mask
 
-        expected_padding_mask = torch.tensor(
-            [[False, False, True, True], [False, True, True, True]]
-        )
-        assert torch.equal(seen["padding_mask"], expected_padding_mask)
-        assert torch.equal(returned_padding_mask, expected_padding_mask)
+        expected_padding_mask = padding_mask
+        assert len(seen) == config.mtp_num_layers
+        for actual_padding_mask in seen:
+            validity, _ = roll_tensor(~expected_padding_mask, shifts=-1, dims=-1)
+            expected_padding_mask = ~validity
+            assert torch.equal(actual_padding_mask, expected_padding_mask)
 
     def test_get_embeddings_detaches_decoder_input(self):
-        """With mtp_detach_heads=True, _get_embeddings detaches decoder_input (severing
-        gradient flow to the shared embedding) while still returning a hidden_states
-        tensor that requires grad so MTP layer params and activation checkpointing work."""
+        """Detach the shared embedding while keeping the MTP checkpoint differentiable."""
         torch.manual_seed(_SEED)
         config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp=1, cp=1)
         config.mtp_detach_heads = True
@@ -1115,13 +1193,11 @@ class TestMultiTokenPredictionLayer:
         def fake_embedding(input_ids, position_ids):
             return emb_weight.clone()
 
-        _, _, _, _, decoder_input, returned_hidden_states = mtp_layer._get_embeddings(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            embedding=fake_embedding,
-            hidden_states=hidden_states,
-            packed_seq_params=None,
+        inputs = MTPConditioning(
+            input_ids=input_ids, position_ids=position_ids, embedding=fake_embedding
         )
+        decoder_input, _, _ = mtp_layer._get_embeddings(inputs)
+        returned_hidden_states = mtp_module._prepare_mtp_hidden_states(hidden_states)
 
         # decoder_input is detached from the embedding graph.
         assert decoder_input.requires_grad is False
@@ -1163,7 +1239,6 @@ class TestMultiTokenPredictionLayer:
         batch_size = 2
         input_ids = torch.tensor([[1, 2, 3, 0], [4, 5, 0, 0]], dtype=torch.int64)
         position_ids = torch.arange(seq_len, dtype=torch.int64).repeat(batch_size, 1)
-        hidden_states = torch.randn(seq_len, batch_size, config.hidden_size)
         embeddings = torch.randn(seq_len, batch_size, config.hidden_size)
 
         def embedding(input_ids, position_ids):
@@ -1184,13 +1259,10 @@ class TestMultiTokenPredictionLayer:
             fake_scatter,
         )
 
-        mtp_layer._get_embeddings(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            embedding=embedding,
-            hidden_states=hidden_states,
-            packed_seq_params=None,
+        inputs = MTPConditioning(
+            input_ids=input_ids, position_ids=position_ids, embedding=embedding
         )
+        mtp_layer._get_embeddings(inputs)
 
         assert (len(scattered) == 1) is expect_scatter
 
@@ -1216,8 +1288,11 @@ class TestMultiTokenPredictionLayer:
         # gradient flow to the detach logic (not the attention kernels). Must be an
         # nn.Module since it is assigned as a child module of the layer.
         class _IdentityMTPLayer(torch.nn.Module):
-            def forward(self, hidden_states, **kwargs):
-                return hidden_states, None
+
+            def layer_interface(self, hidden_states, aux_inputs):
+                assert aux_inputs.input_ids is None
+                assert aux_inputs.mtp is None
+                return hidden_states, LayerAuxOutputs()
 
         for layer in mtp.layers:
             monkeypatch.setattr(layer, "mtp_model_layer", _IdentityMTPLayer())
@@ -1983,18 +2058,12 @@ class TestMTPHiddenStateRollUnderParallelism:
         """
         layer_inputs = []
 
-        class _TokenCountingLayer:
+        class _TokenCountingLayer(_PassthroughMTPEmbeddings):
             """Stands in for an MTP layer: advances the state by exactly one token."""
 
-            def __call__(self, hidden_states, input_ids, position_ids, padding_mask=None, **kwargs):
+            def layer_interface(self, hidden_states, aux_inputs):
                 layer_inputs.append(hidden_states.detach().clone())
-                return (
-                    hidden_states + 1,
-                    input_ids,
-                    position_ids,
-                    padding_mask,
-                    kwargs.get("mtp_input_mask"),
-                )
+                return hidden_states + 1, LayerAuxOutputs()
 
         rolled_history = []
         mixed_states = []
@@ -4291,7 +4360,7 @@ class TestMultiTokenPredictionHybrid:
     @pytest.mark.parametrize("tp", [1, 2])
     @pytest.mark.parametrize("packed", [False, True])
     @pytest.mark.parametrize("with_mask", [False, True])
-    def test_prepare_cp_layout_converts_padding_mask(self, tp, packed, with_mask):
+    def test_prepare_inputs_converts_padding_mask(self, tp, packed, with_mask):
         """Real CP redistribution preserves masks, including newly inserted THD padding."""
         cp = 2
         if Utils.world_size < tp * cp:
@@ -4335,7 +4404,7 @@ class TestMultiTokenPredictionHybrid:
             tp_cp_group=tp_cp_group,
             sequence_parallel=tp > 1,
         )
-        prepared = MultiTokenPredictionBlock.prepare_cp_layout(
+        prepared_hidden_states, prepared_aux_inputs, _ = MultiTokenPredictionBlock.prepare_inputs(
             block,
             input_ids=source["tokens"],
             position_ids=source["position_ids"],
@@ -4345,19 +4414,23 @@ class TestMultiTokenPredictionHybrid:
             labels=source["labels"],
             loss_mask=source["loss_mask"],
             mtp_input_mask=None,
-            packed_seq_params=cp_batch.get_packed_seq_params("contiguous"),
+            aux_inputs=AuxInputs(
+                packed_seq_params=cp_batch.get_packed_seq_params("contiguous"),
+                padding_mask=padding_mask,
+            ),
             cp_batch=cp_batch,
-            padding_mask=padding_mask,
         )
         target_tokens = cp_batch.get_batch("zigzag")["tokens"].chunk(tp, dim=1)[tp_group.rank()]
         torch.testing.assert_close(
-            prepared.hidden_states.squeeze(-1).transpose(0, 1), target_tokens.float()
+            prepared_hidden_states.squeeze(-1).transpose(0, 1), target_tokens.float()
         )
         if with_mask:
-            torch.testing.assert_close(prepared.padding_mask, target_tokens.remainder(3) == 0)
+            torch.testing.assert_close(
+                prepared_aux_inputs.padding_mask, target_tokens.remainder(3) == 0
+            )
             torch.testing.assert_close(padding_mask, original_mask)
         else:
-            assert prepared.padding_mask is None
+            assert prepared_aux_inputs.padding_mask is None
 
     def test_hybrid_mtp_delegates_full_recompute_to_nested_stack(self):
         """Hybrid MTP must not add an outer checkpoint around its HybridStack."""
@@ -4370,41 +4443,29 @@ class TestMultiTokenPredictionHybrid:
         input_ids = torch.arange(4).reshape(1, 4)
         position_ids = torch.arange(4).reshape(1, 4)
         padding_mask = torch.zeros_like(input_ids, dtype=torch.bool)
-        mtp_input_mask = torch.ones_like(input_ids, dtype=torch.bool)
         decoder_input = torch.randn(4, 1, 8)
         hidden_states = torch.randn(4, 1, 8)
         calls = {"inner": 0, "outer": 0}
+        expected_decoder_input = decoder_input
 
-        def get_embeddings(_self, **_kwargs):
-            return (
-                input_ids,
-                position_ids,
-                padding_mask,
-                mtp_input_mask,
-                decoder_input,
-                hidden_states,
-            )
-
-        def inner_forward(_self, **kwargs):
+        def inner_forward(_self, states, aux_inputs, *, decoder_input):
             calls["inner"] += 1
-            assert kwargs["hidden_states"] is hidden_states
+            assert decoder_input is expected_decoder_input
+            assert aux_inputs.mtp is None
+            assert states is hidden_states
+            assert aux_inputs.padding_mask is padding_mask
             return hidden_states + 1
 
-        def outer_forward(_self, **_kwargs):
+        def outer_forward(_self, states, inputs, *, decoder_input):
             calls["outer"] += 1
             raise AssertionError("Hybrid MTP must not use the outer checkpoint")
 
-        layer._get_embeddings = types.MethodType(get_embeddings, layer)
         layer._proj_and_transformer_layer = types.MethodType(inner_forward, layer)
         layer._checkpointed_forward = types.MethodType(outer_forward, layer)
 
-        output, *_ = layer(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            hidden_states=hidden_states,
-            attention_mask=None,
-            padding_mask=padding_mask,
-            embedding=object(),
+        output, _ = layer.layer_interface(
+            hidden_states,
+            AuxInputs(padding_mask=padding_mask, mtp=MTPConditioning(decoder_input=decoder_input)),
         )
 
         assert calls == {"inner": 1, "outer": 0}
@@ -4725,38 +4786,34 @@ class TestMultiTokenPredictionHybrid:
         }
         metric_avg_group = object()
 
-        def decoder(**kwargs):
-            decoder_hidden_states = kwargs["hidden_states"]
-            return (
+        def decoder_layer_interface(decoder_hidden_states, aux_inputs):
+            output = (
                 decoder_hidden_states.unwrap()
                 if hasattr(decoder_hidden_states, "unwrap")
                 else decoder_hidden_states
             )
+            return output, LayerAuxOutputs()
 
         def mtp(**kwargs):
             call_counts["mtp"] += 1
-            call_counts["decoder_input"] = kwargs.get("decoder_input")
-            call_counts["mtp_input_mask"] = kwargs.get("mtp_input_mask")
+            call_counts["decoder_input"] = kwargs["aux_inputs"].mtp.decoder_input
+            call_counts["mtp_input_mask"] = kwargs["aux_inputs"].mtp.mtp_input_mask
             decoder_hidden_states = kwargs["hidden_states"]
             return torch.cat((decoder_hidden_states, decoder_hidden_states + 100.0), dim=0)
 
         class MTPStub:
+            layer_interface = MultiTokenPredictionBlock.layer_interface
+
             def __init__(self):
                 self.forward_impl = mtp
 
-            def prepare_cp_layout(self, **kwargs):
-                return MultiTokenPredictionInputs(
-                    input_ids=kwargs["input_ids"],
-                    position_ids=kwargs["position_ids"],
-                    hidden_states=kwargs["hidden_states"],
-                    decoder_input=kwargs["decoder_input"],
-                    mhc_multistream=kwargs["mhc_multistream"],
-                    labels=kwargs["labels"],
-                    loss_mask=kwargs["loss_mask"],
-                    padding_mask=kwargs["padding_mask"],
-                    mtp_input_mask=kwargs["mtp_input_mask"],
-                    packed_seq_params=kwargs["packed_seq_params"],
-                )
+            prepare_inputs = MultiTokenPredictionBlock.prepare_inputs
+            config = types.SimpleNamespace(
+                linear_cp_layout="contiguous", attention_cp_layout="zigzag"
+            )
+            cp_group = types.SimpleNamespace(size=lambda: 1)
+            tp_group = tp_cp_group = None
+            sequence_parallel = False
 
             def __call__(self, **kwargs):
                 return self.forward_impl(**kwargs)
@@ -4788,7 +4845,7 @@ class TestMultiTokenPredictionHybrid:
             hybrid_layer_config_list=None,
             _has_custom_layers=False,
             position_embedding_type='none',
-            decoder=decoder,
+            decoder=types.SimpleNamespace(layer_interface=decoder_layer_interface),
             share_embeddings_and_output_weights=False,
             mtp_process=True,
             embedding=None,
@@ -4905,9 +4962,6 @@ class TestMultiTokenPredictionHybrid:
         model.mtp.tp_group = tp_group
         model.mtp.tp_cp_group = tp_cp_group
         model.mtp.sequence_parallel = True
-        model.mtp.prepare_cp_layout = types.MethodType(
-            MultiTokenPredictionBlock.prepare_cp_layout, model.mtp
-        )
         # The batch fetch attaches the runtime TP x CP group to each layout's packed params.
         contiguous_packed_seq_params.tp_cp_group = runtime_tp_cp_group
         zigzag_packed_seq_params.tp_cp_group = runtime_tp_cp_group
@@ -4963,6 +5017,7 @@ class TestMultiTokenPredictionHybrid:
                 "labels": labels,
                 "loss_mask": loss_mask,
                 "mtp_input_mask": mtp_input_mask,
+                "padding_mask": padding_mask,
             },
             "zigzag": {
                 "tokens": zigzag_input_ids,
@@ -4970,6 +5025,7 @@ class TestMultiTokenPredictionHybrid:
                 "labels": zigzag_labels,
                 "loss_mask": zigzag_loss_mask,
                 "mtp_input_mask": zigzag_mtp_input_mask,
+                "padding_mask": zigzag_padding_mask,
             },
         }
         cp_batch = ContextParallelBatch(
@@ -5007,19 +5063,23 @@ class TestMultiTokenPredictionHybrid:
         )
 
         assert captured["mtp"]["hidden_states"] is zigzag_hidden_states
-        assert captured["mtp"]["decoder_input"] is zigzag_hidden_states
-        assert captured["mtp"]["input_ids"] is zigzag_input_ids
-        assert captured["mtp"]["position_ids"] is zigzag_position_ids
-        assert captured["mtp"]["mtp_input_mask"] is zigzag_mtp_input_mask
-        assert captured["mtp"]["packed_seq_params"] is zigzag_packed_seq_params
+        layer_inputs = captured["mtp"]["aux_inputs"]
+        assert layer_inputs.mtp.decoder_input is zigzag_hidden_states
+        assert layer_inputs.mtp.input_ids is zigzag_input_ids
+        assert layer_inputs.mtp.position_ids is zigzag_position_ids
+        assert layer_inputs.mtp.mtp_input_mask is zigzag_mtp_input_mask
+        assert layer_inputs.input_ids is None
+        assert layer_inputs.packed_seq_params is zigzag_packed_seq_params
         assert (
-            captured["mtp"]["packed_seq_params_by_layout"] is expected_packed_seq_params_by_layout
+            layer_inputs.cp_layout.packed_seq_params_by_layout
+            is expected_packed_seq_params_by_layout
         )
-        assert captured["mtp"]["cp_layout_plan"] is cp_layout_plan
+        assert layer_inputs.cp_layout.plan is cp_layout_plan
+        assert layer_inputs.cp_layout.padding_mask_by_layout is None
         if with_mask:
-            torch.testing.assert_close(captured["mtp"]["padding_mask"], zigzag_padding_mask)
+            torch.testing.assert_close(layer_inputs.padding_mask, zigzag_padding_mask)
         else:
-            assert captured["mtp"]["padding_mask"] is None
+            assert layer_inputs.padding_mask is None
         assert captured["mtp_loss"]["labels"] is zigzag_labels
         assert captured["mtp_loss"]["loss_mask"] is zigzag_loss_mask
         assert captured["mtp_loss"]["packed_seq_params"] is zigzag_packed_seq_params
